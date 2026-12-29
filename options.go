@@ -13,6 +13,7 @@ type config struct {
 	tracerProvider trace.TracerProvider
 	meterProvider  metric.MeterProvider
 
+	spanKind       trace.SpanKind
 	nameInSpanName bool
 	nameInMetrics  bool
 	errorMessages  bool
@@ -34,6 +35,13 @@ func WithTracerProvider(provider trace.TracerProvider) Option {
 // one.
 func WithMeterProvider(provider metric.MeterProvider) Option {
 	return func(c *config) { c.meterProvider = provider }
+}
+
+// WithSpanKind sets the kind of the span of an operation, which is
+// trace.SpanKindInternal by default, for a span of the HTTP server to be around
+// it. Use trace.SpanKindServer when nothing else records the request.
+func WithSpanKind(kind trace.SpanKind) Option {
+	return func(c *config) { c.spanKind = kind }
 }
 
 // WithOperationNameInSpanName names the span of an operation after its type

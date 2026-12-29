@@ -32,9 +32,12 @@ the exported API of the library: what the hooks cannot tell is asked for there.
    operation, is opt-in.
 4. **Names.** Names follow the released
    [semantic conventions](https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/),
-   then their draft. The others are all in `names.go`. A change to a recorded
-   name or to a default breaks dashboards: it needs a minor release and a line
-   in its notes that says what to change.
+   then their draft. The others are all in `names.go`. One default follows the
+   draft against the released text, by a decision of the maintainers: the span
+   of an operation is `INTERNAL`, with `WithSpanKind` for `SERVER`. Once a
+   version is released, a change to a recorded name or to a default breaks
+   dashboards: it needs a minor release and a line in its notes that says what
+   to change. Before the first release there is nothing to migrate from.
 5. **Cost.** A request that is not sampled does no work for spans beyond
    starting them, and its fields run no hook. Report `BenchmarkDo` before and
    after a change to what runs for each request.

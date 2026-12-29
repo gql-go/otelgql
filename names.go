@@ -8,6 +8,7 @@ const (
 	spanUnknownOperation  = "GraphQL Operation"
 	spanSubscriptionEvent = "GraphQL Subscription Event"
 	spanBatch             = "GraphQL Batch"
+	spanLoaderBatch       = "GraphQL DataLoader Batch"
 
 	eventError = "graphql.error"
 
@@ -16,7 +17,9 @@ const (
 	metricBatchDuration   = "graphql.batch.duration"
 	metricBatchSize       = "graphql.batch.size"
 
-	keyErrorCount   = attribute.Key("graphql.response.error_count")
+	keyProcessingType = attribute.Key("graphql.processing.type")
+
+	keyErrorCount   = attribute.Key("graphql.error.count")
 	keyErrorMessage = attribute.Key("graphql.error.message")
 	keyErrorRule    = attribute.Key("graphql.error.rule")
 
@@ -30,4 +33,17 @@ const (
 	keyBatchName   = attribute.Key("graphql.batch.name")
 	keyBatchSize   = attribute.Key("graphql.batch.size")
 	keyBatchFailed = attribute.Key("graphql.batch.failed_count")
+
+	keyLoaderName      = attribute.Key("graphql.dataloader.name")
+	keyLoaderBatchSize = attribute.Key("graphql.dataloader.batch.size")
+)
+
+// The values of graphql.processing.type, which tells the spans apart. The
+// draft has no batch resolvers, so the value for them is of this package.
+var (
+	processingRequest = keyProcessingType.String("request")
+	processingEvent   = keyProcessingType.String("subscription_event")
+	processingResolve = keyProcessingType.String("resolve")
+	processingLoader  = keyProcessingType.String("dataloader_batch")
+	processingBatch   = keyProcessingType.String("batch_resolve")
 )
