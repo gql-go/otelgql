@@ -489,12 +489,16 @@ func TestUnsampled(t *testing.T) {
 		otelgql.WithDocument(func(string) string { called = true; return "" }))
 	tel.do("{ hello users { posts } }")
 	tel.do("{ missing }")
+	tel.do("{ users { team } }")
 	tel.expectNames()
 	if called {
 		t.Error("work done for a request that is not sampled")
 	}
-	tel.expectPoints("graphql.server.request.duration", "1 error.type=validation", "1 graphql.operation.type=query")
-	tel.expectPoints("graphql.batch.size", "1 sum=3 graphql.batch.kind=field,graphql.batch.name=User.posts")
+	tel.expectPoints("graphql.server.request.duration",
+		"1 error.type=resolver,graphql.operation.type=query", "1 error.type=validation", "1 graphql.operation.type=query")
+	tel.expectPoints("graphql.batch.duration",
+		"1 error.type=resolver,graphql.batch.kind=loader,graphql.batch.name=teams",
+		"1 graphql.batch.kind=field,graphql.batch.name=User.posts")
 }
 
 func TestNestedExecution(t *testing.T) {
