@@ -27,19 +27,25 @@ correctness, compatibility, privacy or bounded metrics rules below is P1.
 - Bounded metrics: the attributes of a metric take their values from the
   schema or from a fixed list. Flag one that a client chooses, such as the
   name of the operation, unless it is opt-in.
-- Names: names follow the released OpenTelemetry semantic conventions, then
-  their draft; the others are all in names.go. Flag a recorded name written
-  elsewhere, and a changed name or default that the description does not
-  call out, since it breaks dashboards.
-- Cost: a request that is not sampled does no work for spans beyond starting
-  them, and its fields run no hook. Flag work done before the sampling
-  decision is checked, such as printing the document, and a change to what
-  runs for each request whose description gives no BenchmarkDo result from
-  before and after.
-- Dependencies: only gql-go/graphql and the OpenTelemetry API; the SDK is for
-  tests. Flag another dependency and a replace directive. A pseudo-version of
-  gql-go/graphql is accepted until a release of this module.
+- Names: names follow the released OpenTelemetry semantic conventions, used
+  through the semconv package, then their draft. The names this module defines
+  are all in names.go: flag one defined elsewhere in production code. A
+  changed name or default breaks dashboards: it needs a minor release and a
+  line in its notes that says what to change, so flag a description that does
+  not give that line.
+- Cost: a request that is not sampled does no work for spans beyond what
+  starting them needs, and its fields run no hook. Flag work done only for a
+  span before checking that it records, such as copying the document; work
+  for metrics is expected, since they cover requests that are not sampled.
+  Flag a change to what runs for each request whose description gives no
+  BenchmarkDo result from before and after.
+- Dependencies: the direct ones are only gql-go/graphql and the OpenTelemetry
+  API, with the SDK for tests; indirect ones are not a finding. Flag a
+  replace directive. A pseudo-version is accepted between releases, but a
+  release requires released versions of both.
 - Docs: a change to what is recorded, or an option, updates the README.
+- Tests present: every feature and every fix comes with a test, error paths
+  included.
 - Tests and examples: review _test.go files with the same care as production
   code. Flag a test that cannot fail for the behaviour its name or comment
   claims to check.
