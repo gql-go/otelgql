@@ -1,0 +1,46 @@
+# PR-Agent settings for its reviews and /ask answers. The workflow in
+# .github/workflows/pr-agent.yml sets the model, the credentials and the
+# context limits. The review rules restate the repository-specific rules of
+# AGENTS.md, which PR-Agent also reads as context; keep them in sync.
+
+[pr_reviewer]
+require_ticket_analysis_review = false
+extra_instructions = '''
+This module records OpenTelemetry traces and metrics of gql-go/graphql
+schemas through the extension hooks of that library. A violation of the
+correctness, compatibility, privacy or bounded metrics rules below is P1.
+
+- Correctness: flag a span that is started and never ended, or ended twice,
+  on any path, errors, panics and cancelled contexts included; a wrong parent
+  span; a data race, since hooks run concurrently for concurrent requests,
+  fields and batches; and a panic in a hook, which becomes an error of the
+  request.
+- Compatibility: flag an exported function, method, type, constant, variable
+  or struct field that is removed, renamed, or whose signature changes.
+  Updating the callers inside this repository does not make it compatible.
+- Privacy: the values of variables are never recorded, not even behind an
+  option. What may hold a value that a client or a resolver chose, such as
+  the text of the document or the message of an error, is recorded only
+  behind an option that is off by default. Flag a new attribute, event or
+  status description that records such a value by default, and one with no
+  test that pins that it is absent without the option.
+- Bounded metrics: the attributes of a metric take their values from the
+  schema or from a fixed list. Flag one that a client chooses, such as the
+  name of the operation, unless it is opt-in.
+- Names: names follow the released OpenTelemetry semantic conventions, then
+  their draft; the others are all in names.go. Flag a recorded name written
+  elsewhere, and a changed name or default that the description does not
+  call out, since it breaks dashboards.
+- Cost: a request that is not sampled does no work for spans beyond starting
+  them, and its fields run no hook. Flag work done before the sampling
+  decision is checked, such as printing the document, and a change to what
+  runs for each request whose description gives no BenchmarkDo result from
+  before and after.
+- Dependencies: only gql-go/graphql and the OpenTelemetry API; the SDK is for
+  tests. Flag another dependency and a replace directive. A pseudo-version of
+  gql-go/graphql is accepted until a release of this module.
+- Docs: a change to what is recorded, or an option, updates the README.
+- Tests and examples: review _test.go files with the same care as production
+  code. Flag a test that cannot fail for the behaviour its name or comment
+  claims to check.
+'''
