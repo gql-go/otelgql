@@ -467,6 +467,61 @@ func TestPanicInOptions(t *testing.T) {
 	}
 }
 
+// nilError is an error whose methods panic for a nil pointer.
+type nilError struct{ err error }
+
+func (e *nilError) Error() string { return e.err.Error() }
+
+func (e *nilError) Unwrap() error { return e.err }
+
+func TestPanicInError(t *testing.T) {
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
+	defer otel.SetErrorHandler(previous)
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages())
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"field": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, (*nilError)(nil)
+		}},
+		"batch": {Type: graphql.String, BatchResolve: func([]graphql.ResolveParams) []graphql.BatchResult {
+			return []graphql.BatchResult{{Err: (*nilError)(nil)}}
+		}},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages()),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"{ field }", "{ batch }"} {
+		result := tel.do(query, func(p *graphql.Params) { p.Schema = schema })
+		for _, err := range result.Errors {
+			if strings.Contains(err.Message, "otelgql") {
+				t.Errorf("the extension failed the request: %v", err)
+			}
+		}
+	}
+	tel.expectNames("GraphQL Batch Query.batch", "Query.field", "query", "query")
+	for _, name := range []string{"GraphQL Batch Query.batch", "Query.field"} {
+		if got := attrs(tel.span(name)); !strings.HasPrefix(got, "error.type=resolver,") {
+			t.Errorf("attributes of %q: %s", name, got)
+		}
+	}
+}
+
+// second is an extension with a name of its own.
+type second struct{ *otelgql.Extension }
+
+func (second) Name() string { return "second" }
+
+func TestTwoExtensions(t *testing.T) {
+	tel, other := newTelemetry(t, sdktrace.AlwaysSample()), newTelemetry(t, sdktrace.AlwaysSample())
+	tel.schema.AddExtensions(second{otelgql.New(otelgql.WithTracerProvider(other.tracer))})
+	tel.do("subscription { tick }")
+	tel.expectNames("subscription")
+	other.expectNames("subscription")
+}
+
 func TestSharedOptions(t *testing.T) {
 	opts := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithFieldSpans(nil)}
 	var wg sync.WaitGroup

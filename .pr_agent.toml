@@ -28,7 +28,8 @@ correctness, compatibility, privacy or bounded metrics rules below is P1.
   operation is recorded as a span attribute on purpose; in the name of a span
   or in a metric it is opt-in.
 - Bounded metrics: the attributes of a metric take their values from the
-  schema or from a fixed list. Flag one that a client chooses, such as the
+  schema, from the code of the application, such as the name of a loader, or
+  from a fixed list. Flag one that a client chooses, such as the
   name of the operation, unless it is opt-in.
 - Names: names follow the released OpenTelemetry semantic conventions, used
   through the semconv package, then their draft. The span, event, metric and

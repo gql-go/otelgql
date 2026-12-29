@@ -59,7 +59,9 @@ start of a subscription, only its events.
 | `graphql.batch.size` | `{item}` | `graphql.batch.kind`, `graphql.batch.name` |
 
 All are histograms, whose count is the number of operations or batches. They
-include the requests that are not sampled.
+include the requests that are not sampled. The name of a batch is the field or
+the `LoaderConfig.Name`: give each loader a fixed one, since each name makes a
+new series.
 
 ## Options
 

@@ -1,7 +1,6 @@
 package otelgql
 
 import (
-	"errors"
 	"strconv"
 	"strings"
 
@@ -67,11 +66,11 @@ func kindOf(err *gqlerrors.FormattedError, unknown gqlerrors.Kind) gqlerrors.Kin
 }
 
 // resolverErrorType is the error.type of what a field or batch hook receives:
-// an error that a resolver returned, unless the library gave it a kind.
+// an error that a resolver returned, unless the library gave it a kind. It
+// calls no method of err, which is the application's and may panic.
 func resolverErrorType(err error) attribute.KeyValue {
 	kind := gqlerrors.KindResolver
-	var formatted gqlerrors.FormattedError
-	if errors.As(err, &formatted) {
+	if formatted, ok := err.(gqlerrors.FormattedError); ok {
 		kind = kindOf(&formatted, kind)
 	}
 	return typeOf(rankOf(kind))
@@ -121,10 +120,16 @@ func fieldName(err *gqlerrors.FormattedError) string {
 func (e *Extension) recordFailure(span trace.Span, err error) {
 	description := ""
 	if e.config.errorMessages {
-		description = err.Error()
+		description = messageOf(err)
 	}
 	span.SetStatus(codes.Error, description)
 	span.SetAttributes(resolverErrorType(err))
+}
+
+// messageOf returns the message of err, or "" when its Error method panics.
+func messageOf(err error) string {
+	defer handlePanic("Error, of an error of a resolver,")
+	return err.Error()
 }
 
 // pathString returns path in the form users[0].name.

@@ -11,7 +11,6 @@ package otelgql
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/gql-go/graphql"
@@ -82,9 +81,11 @@ func New(opts ...Option) *Extension {
 	return e
 }
 
+// The keys of the context values hold the extension, since a schema may have
+// more than one, such as to send its spans to two providers.
 type (
-	requestKey   struct{}
-	operationKey struct{}
+	requestKey   struct{ e *Extension }
+	operationKey struct{ e *Extension }
 )
 
 // request is what is known of a request before its execution.
@@ -117,7 +118,7 @@ func (e *Extension) GetResult(context.Context) interface{} { return nil }
 
 // Init implements graphql.Extension.
 func (e *Extension) Init(ctx context.Context, p *graphql.Params) context.Context {
-	return context.WithValue(ctx, requestKey{}, &request{start: time.Now(), document: p.RequestString})
+	return context.WithValue(ctx, requestKey{e}, &request{start: time.Now(), document: p.RequestString})
 }
 
 // ParseDidStart implements graphql.Extension.
@@ -141,7 +142,7 @@ func (e *Extension) ValidationDidStart(ctx context.Context) (context.Context, gr
 // reject records a request that fails with errs before its execution. The span
 // of a request starts once its operation is known, so it has none yet.
 func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) {
-	req, ok := ctx.Value(requestKey{}).(*request)
+	req, ok := ctx.Value(requestKey{e}).(*request)
 	if !ok {
 		return
 	}
@@ -176,7 +177,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		attrs    = []attribute.KeyValue{typeAttr}
 		options  []trace.SpanStartOption
 	)
-	req, _ := ctx.Value(requestKey{}).(*request)
+	req, _ := ctx.Value(requestKey{e}).(*request)
 	if req != nil && !req.taken {
 		req.taken = true
 		start, document = req.start, req.document
@@ -214,12 +215,12 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		e.recordDocument(span, document)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration}
-	return context.WithValue(ctx, operationKey{}, op), graphql.OperationHooks{SkipFields: !recording || e.config.fields == nil}
+	return context.WithValue(ctx, operationKey{e}, op), graphql.OperationHooks{SkipFields: !recording || e.config.fields == nil}
 }
 
 // ExecutionDidStart implements graphql.Extension.
 func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, graphql.ExecutionFinishFunc) {
-	op, ok := ctx.Value(operationKey{}).(*operation)
+	op, ok := ctx.Value(operationKey{e}).(*operation)
 	if !ok {
 		return ctx, func(*graphql.Result) {}
 	}
@@ -259,7 +260,7 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 	ctx, span := e.tracer.Start(ctx, coordinate, trace.WithAttributes(attrs...))
 	return ctx, func(_ interface{}, err error) {
 		switch {
-		case errors.Is(err, graphql.ErrFieldDiscarded):
+		case err == graphql.ErrFieldDiscarded:
 			span.SetAttributes(keyFieldDiscarded.Bool(true))
 		case err != nil:
 			e.recordFailure(span, err)

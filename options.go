@@ -92,22 +92,23 @@ func WithFieldSpans(filter func(*graphql.ResolveInfo) bool) Option {
 
 // selects calls the filter of WithFieldSpans.
 func (c *config) selects(info *graphql.ResolveInfo) bool {
-	defer handlePanic("WithFieldSpans")
+	defer handlePanic("the function of WithFieldSpans")
 	return c.fields(info)
 }
 
 // redacted calls the function of WithDocument.
 func (c *config) redacted(document string) string {
-	defer handlePanic("WithDocument")
+	defer handlePanic("the function of WithDocument")
 	return c.document(document)
 }
 
-// handlePanic, deferred, reports a panic of the function given to option to
-// the error handler of OpenTelemetry, so that it does not fail the request.
-// The value of the panic, which may hold the document, is left out.
-func handlePanic(option string) {
+// handlePanic, deferred, reports a panic of function, which is the
+// application's, to the error handler of OpenTelemetry, so that it does not
+// fail the request. The value of the panic, which may hold the document, is
+// left out.
+func handlePanic(function string) {
 	if r := recover(); r != nil {
-		otel.Handle(fmt.Errorf("otelgql: the function of %s panicked with a %T", option, r))
+		otel.Handle(fmt.Errorf("otelgql: %s panicked with a %T", function, r))
 	}
 }
 

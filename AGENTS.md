@@ -27,8 +27,9 @@ the exported API of the library: what the hooks cannot tell is asked for there.
    default, and a test pins that it is not recorded without it. The name of the
    operation is an attribute of its span on purpose.
 3. **Bounded metrics.** The attributes of a metric take their values from the
-   schema or from a fixed list. One that a client chooses, such as the name of
-   the operation, is opt-in.
+   schema, from the code of the application, such as the name of a loader, or
+   from a fixed list. One that a client chooses, such as the name of the
+   operation, is opt-in.
 4. **Names.** Names follow the released
    [semantic conventions](https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/),
    then their draft. The others are all in `names.go`. A change to a recorded
