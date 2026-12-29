@@ -1,0 +1,127 @@
+package otelgql
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+
+	"github.com/gql-go/graphql/gqlerrors"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// maxErrorEvents is the most errors of a result that become events of a span.
+const maxErrorEvents = 10
+
+// kinds holds the error.type of each kind. In a result with errors of several
+// kinds, the first one here names it.
+var kinds = []struct {
+	kind gqlerrors.Kind
+	name string
+}{
+	{gqlerrors.KindPanic, "panic"},
+	{gqlerrors.KindContext, "context"},
+	{gqlerrors.KindSyntax, "syntax"},
+	{gqlerrors.KindValidation, "validation"},
+	{gqlerrors.KindOperation, "operation"},
+	{gqlerrors.KindVariables, "variables"},
+	{gqlerrors.KindResolver, "resolver"},
+	{gqlerrors.KindExecution, "execution"},
+}
+
+// rankOf returns the position of kind in kinds, or its length for others.
+func rankOf(kind gqlerrors.Kind) int {
+	for i, k := range kinds {
+		if k.kind == kind {
+			return i
+		}
+	}
+	return len(kinds)
+}
+
+func typeOf(rank int) attribute.KeyValue {
+	if rank < len(kinds) {
+		return semconv.ErrorTypeKey.String(kinds[rank].name)
+	}
+	return semconv.ErrorTypeOther
+}
+
+// resultErrorType returns the error.type of a result with errs, which does
+// not depend on their order. unknown is the kind of the errors without one.
+func resultErrorType(errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) attribute.KeyValue {
+	rank := len(kinds)
+	for i := range errs {
+		rank = min(rank, rankOf(kindOf(&errs[i], unknown)))
+	}
+	return typeOf(rank)
+}
+
+func kindOf(err *gqlerrors.FormattedError, unknown gqlerrors.Kind) gqlerrors.Kind {
+	if kind := err.Kind(); kind != gqlerrors.KindUnknown {
+		return kind
+	}
+	return unknown
+}
+
+// resolverErrorType is the error.type of what a field or batch hook receives:
+// an error that a resolver returned, unless the library gave it a kind.
+func resolverErrorType(err error) attribute.KeyValue {
+	kind := gqlerrors.KindResolver
+	var formatted gqlerrors.FormattedError
+	if errors.As(err, &formatted) {
+		kind = kindOf(&formatted, kind)
+	}
+	return typeOf(rankOf(kind))
+}
+
+// recordErrors marks the span of an operation as failed with errs, and adds an
+// event for each of the first ones.
+func (e *Extension) recordErrors(span trace.Span, errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) {
+	span.SetStatus(codes.Error, "")
+	span.SetAttributes(resultErrorType(errs, unknown), keyErrorCount.Int(len(errs)))
+	for i := range errs[:min(len(errs), maxErrorEvents)] {
+		err := &errs[i]
+		attrs := []attribute.KeyValue{typeOf(rankOf(kindOf(err, unknown)))}
+		if rule := err.Rule(); rule != "" {
+			attrs = append(attrs, keyErrorRule.String(rule))
+		}
+		if len(err.Path) > 0 {
+			attrs = append(attrs, keyFieldPath.String(pathString(err.Path)))
+		}
+		if e.config.errorMessages {
+			attrs = append(attrs, keyErrorMessage.String(err.Message))
+		}
+		span.AddEvent(eventError, trace.WithAttributes(attrs...))
+	}
+}
+
+// recordFailure marks the span of a field or batch as failed with err.
+func (e *Extension) recordFailure(span trace.Span, err error) {
+	description := ""
+	if e.config.errorMessages {
+		description = err.Error()
+	}
+	span.SetStatus(codes.Error, description)
+	span.SetAttributes(resolverErrorType(err))
+}
+
+// pathString returns path in the form users[0].name.
+func pathString(path []interface{}) string {
+	var b strings.Builder
+	for _, key := range path {
+		switch key := key.(type) {
+		case int:
+			b.WriteByte('[')
+			b.WriteString(strconv.Itoa(key))
+			b.WriteByte(']')
+		case string:
+			if b.Len() > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(key)
+		}
+	}
+	return b.String()
+}
