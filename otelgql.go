@@ -146,6 +146,7 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 	if !ok {
 		return
 	}
+	elapsed := time.Since(req.start)
 	ctx, span := e.tracer.Start(ctx, spanUnknownOperation,
 		trace.WithSpanKind(trace.SpanKindServer), trace.WithTimestamp(req.start))
 	if span.IsRecording() {
@@ -153,7 +154,7 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 		e.recordErrors(span, errs, unknown)
 	}
 	span.End()
-	e.requestDuration.Record(ctx, time.Since(req.start).Seconds(), metric.WithAttributes(resultErrorType(errs, unknown)))
+	e.requestDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(resultErrorType(errs, unknown)))
 }
 
 func (e *Extension) recordDocument(span trace.Span, document string) {
@@ -225,6 +226,8 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 		return ctx, func(*graphql.Result) {}
 	}
 	return ctx, func(result *graphql.Result) {
+		// Before the span ends, which may export it.
+		elapsed := time.Since(op.start)
 		attrs := op.attrs
 		if result != nil && len(result.Errors) > 0 {
 			attrs = append(attrs[:len(attrs):len(attrs)], resultErrorType(result.Errors, gqlerrors.KindUnknown))
@@ -233,7 +236,7 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 			}
 		}
 		op.span.End()
-		op.duration.Record(ctx, time.Since(op.start).Seconds(), metric.WithAttributes(attrs...))
+		op.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
 	}
 }
 
@@ -260,6 +263,7 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 	ctx, span := e.tracer.Start(ctx, coordinate, trace.WithAttributes(attrs...))
 	return ctx, func(_ interface{}, err error) {
 		switch {
+		case !span.IsRecording():
 		case err == graphql.ErrFieldDiscarded:
 			span.SetAttributes(keyFieldDiscarded.Bool(true))
 		case err != nil:
@@ -287,6 +291,7 @@ func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (
 	withSpan := func(ctx context.Context) context.Context { return trace.ContextWithSpan(ctx, span) }
 
 	return withSpan, func(failed int, err error) {
+		elapsed := time.Since(start)
 		e.batchSize.Record(ctx, int64(info.Size), metric.WithAttributes(attrs...))
 		if err != nil {
 			attrs = append(attrs, resolverErrorType(err))
@@ -296,6 +301,6 @@ func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (
 			}
 		}
 		span.End()
-		e.batchDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
+		e.batchDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
 	}
 }

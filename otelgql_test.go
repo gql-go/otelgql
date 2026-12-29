@@ -273,24 +273,24 @@ func TestErrors(t *testing.T) {
 		point     string
 	}{
 		"syntax": {query: `{ hello(in: "` + secret + `" }`, span: "GraphQL Operation",
-			attrs: "error.type=syntax,graphql.response.error_count=1", point: "1 error.type=syntax"},
+			attrs: "error.type=syntax,graphql.response.error_count=1", point: "error.type=syntax"},
 		"validation": {query: `{ hello(in: "` + secret + `") }`, span: "GraphQL Operation",
-			attrs: "error.type=validation,graphql.response.error_count=1", point: "1 error.type=validation"},
+			attrs: "error.type=validation,graphql.response.error_count=1", point: "error.type=validation"},
 		"variables": {query: "query($in: Int) { hello(in: $in) }", variables: map[string]interface{}{"in": secret}, span: "query",
 			attrs: "error.type=variables,graphql.operation.type=query,graphql.response.error_count=1",
-			point: "1 error.type=variables,graphql.operation.type=query"},
+			point: "error.type=variables,graphql.operation.type=query"},
 		"resolver": {query: "{ plain fail }", span: "query",
 			attrs: "error.type=resolver,graphql.operation.type=query,graphql.response.error_count=1",
-			point: "1 error.type=resolver,graphql.operation.type=query"},
+			point: "error.type=resolver,graphql.operation.type=query"},
 		"panic": {query: "{ fail panics }", span: "query",
 			attrs: "error.type=panic,graphql.operation.type=query,graphql.response.error_count=2",
-			point: "1 error.type=panic,graphql.operation.type=query"},
+			point: "error.type=panic,graphql.operation.type=query"},
 		"execution": {query: "{ required }", span: "query",
 			attrs: "error.type=execution,graphql.operation.type=query,graphql.response.error_count=1",
-			point: "1 error.type=execution,graphql.operation.type=query"},
+			point: "error.type=execution,graphql.operation.type=query"},
 		"context": {query: "{ plain }", cancelled: true, span: "query",
 			attrs: "error.type=context,graphql.operation.type=query,graphql.response.error_count=1",
-			point: "1 error.type=context,graphql.operation.type=query"},
+			point: "error.type=context,graphql.operation.type=query"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, cached := range []bool{false, true} {
@@ -300,12 +300,21 @@ func TestErrors(t *testing.T) {
 				if test.cancelled {
 					cancel()
 				}
-				result := tel.do(test.query, func(p *graphql.Params) {
+				cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+				request := func(p *graphql.Params) {
 					p.Context, p.VariableValues = ctx, test.variables
 					if cached {
-						p.PlanCache = graphql.NewPlanCache(graphql.PlanCacheOptions{})
+						p.PlanCache = cache
 					}
-				})
+				}
+				point := "1 " + test.point
+				if cached {
+					// The request below is served from the cache.
+					tel.do(test.query, request)
+					tel.spans.Reset()
+					point = "2 " + test.point
+				}
+				result := tel.do(test.query, request)
 				if !result.HasErrors() {
 					t.Fatal("no errors")
 				}
@@ -321,7 +330,7 @@ func TestErrors(t *testing.T) {
 				if recorded := fmt.Sprint(span.Events(), span.Attributes()); strings.Contains(recorded, secret) {
 					t.Errorf("a value was recorded: %s", recorded)
 				}
-				tel.expectPoints("graphql.server.request.duration", test.point)
+				tel.expectPoints("graphql.server.request.duration", point)
 			}
 		})
 	}
@@ -487,6 +496,10 @@ func TestPanicInError(t *testing.T) {
 			return []graphql.BatchResult{{Err: (*nilError)(nil)}}
 		}},
 	}})
+	plain, err := graphql.NewSchema(graphql.SchemaConfig{Query: query})
+	if err != nil {
+		t.Fatal(err)
+	}
 	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
 		otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages()),
 	}})
@@ -495,10 +508,9 @@ func TestPanicInError(t *testing.T) {
 	}
 	for _, query := range []string{"{ field }", "{ batch }"} {
 		result := tel.do(query, func(p *graphql.Params) { p.Schema = schema })
-		for _, err := range result.Errors {
-			if strings.Contains(err.Message, "otelgql") {
-				t.Errorf("the extension failed the request: %v", err)
-			}
+		want := tel.do(query, func(p *graphql.Params) { p.Schema = plain })
+		if got, want := fmt.Sprint(result.Data, result.Errors), fmt.Sprint(want.Data, want.Errors); got != want {
+			t.Errorf("%s: %s with the extension, %s without", query, got, want)
 		}
 	}
 	tel.expectNames("GraphQL Batch Query.batch", "Query.field", "query", "query")
@@ -507,6 +519,45 @@ func TestPanicInError(t *testing.T) {
 			t.Errorf("attributes of %q: %s", name, got)
 		}
 	}
+}
+
+// dropFields is a sampler that drops the spans of fields.
+type dropFields struct{ sdktrace.Sampler }
+
+func (s dropFields) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if strings.Contains(p.Name, ".") {
+		return sdktrace.NeverSample().ShouldSample(p)
+	}
+	return s.Sampler.ShouldSample(p)
+}
+
+// countedError counts the calls of its Error method.
+type countedError struct{ calls *int }
+
+func (e countedError) Error() string { *e.calls++; return "counted" }
+
+func TestDroppedFieldSpan(t *testing.T) {
+	calls := 0
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"field": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, countedError{&calls}
+		}},
+	}})
+	count := func(ext ...graphql.Extension) int {
+		schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: ext})
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls = 0
+		graphql.Do(graphql.Params{Schema: schema, RequestString: "{ field }"})
+		return calls
+	}
+	tel := newTelemetry(t, dropFields{sdktrace.AlwaysSample()})
+	got := count(otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages()))
+	if want := count(); got != want {
+		t.Errorf("Error called %d times, want %d as without the extension", got, want)
+	}
+	tel.expectNames("query")
 }
 
 // second is an extension with a name of its own.
