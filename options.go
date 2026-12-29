@@ -114,8 +114,9 @@ func WithFieldDepth(depth int) Option {
 // each operation, such as the client or the tenant of the request, which it
 // reads from the context. It is called only for the requests whose span is
 // recorded, concurrently for concurrent requests, and when it panics nothing
-// is added. The metrics do
-// not get these attributes.
+// is added. What it returns is recorded as it is, except under the keys that
+// this package sets, which keep their values. The metrics do not get these
+// attributes.
 func WithOperationAttributes(attrs func(ctx context.Context, operation graphql.OperationInfo) []attribute.KeyValue) Option {
 	return func(c *config) { c.attributes = attrs }
 }
@@ -126,12 +127,12 @@ func (c *config) selects(info *graphql.ResolveInfo) bool {
 	if c.fieldDepth > 0 {
 		depth := 0
 		for path := info.Path; path != nil; path = path.Prev {
-			if _, index := path.Key.(int); !index {
-				depth++
+			if _, index := path.Key.(int); index {
+				continue
 			}
-		}
-		if depth > c.fieldDepth {
-			return false
+			if depth++; depth > c.fieldDepth {
+				return false
+			}
 		}
 	}
 	defer handlePanic("the function of WithFieldSpans")

@@ -764,7 +764,11 @@ func TestOperationAttributes(t *testing.T) {
 	attributes := otelgql.WithOperationAttributes(func(ctx context.Context, operation graphql.OperationInfo) []attribute.KeyValue {
 		calls++
 		tenant, _ := ctx.Value(tenantKey{}).(string)
-		return []attribute.KeyValue{attribute.String("app.tenant", tenant), attribute.String("app.operation", operation.Name)}
+		return []attribute.KeyValue{
+			attribute.String("app.tenant", tenant), attribute.String("app.operation", operation.Name),
+			// Keys of the package keep the values it gives them.
+			attribute.String("graphql.operation.type", "mutation"), attribute.String("graphql.processing.type", "other"),
+		}
 	})
 	ctx := context.WithValue(context.Background(), tenantKey{}, "acme")
 	tel := newTelemetry(t, sdktrace.AlwaysSample(), attributes)
