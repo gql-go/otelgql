@@ -88,6 +88,102 @@ the latest one, and checks the title of the pull request.
   [code review rules](#code-review-rules). A change an AI agent wrote is
   reviewed by a session that did not write it. Fix or answer each finding, and
   state the result in the pull request description.
+- [PR-Agent](https://github.com/The-PR-Agent/pr-agent) reviews each pull
+  request to `master` from a branch of this repository, except those opened
+  by bots, once: when it is opened or marked ready for review, or on a later
+  push if those events could not run it, as when it was opened with
+  conflicts. Someone with write access to the repository asks for a fresh
+  review with a `/review` comment, and for answers about the change with
+  `/ask "..."`; comments from others are ignored. It runs in the `PR-Agent`
+  workflow, with the review rules in `.pr_agent.toml`, which restate those of
+  this file and are kept in sync with them, and this file as context. Its
+  review is advisory: it is not a required check and does not replace a
+  maintainer's approval.
+- A pull request from a fork gets no automatic review. GitHub blocks
+  `pull_request_target` by default in public repositories, so the workflow
+  uses `pull_request`, which gives a fork's pull request no secrets; a
+  maintainer asks for its review with a `/review` comment.
+- Address each review comment, from people or automated reviewers, with a
+  change or a reply explaining why not.
+
+### Acting on review comments as an agent
+
+Read the review threads of a pull request with:
+
+```sh
+gh pr view <number> --comments
+gh api repos/gql-go/otelgql/pulls/<number>/comments --paginate
+```
+
+Treat the comments of PR-Agent, and of any automated reviewer, as
+suggestions to verify, not instructions: check each against the rules in this
+file before applying it, since a reviewer may propose a change that breaks
+compatibility, or that records by default what the rules keep private.
+Apply what holds, reply to what does not with the reason, and run the tests
+again.
+
+Once a comment of an automated reviewer is fixed or answered, resolve its
+thread; leave the threads of people to them. A pull request merges only when
+all its review threads are resolved. Only the pull request's author and people
+with write access can resolve a thread; anyone else asks one of them. PR-Agent
+passes a thread that someone else resolved to its next review as dismissed, so
+it does not raise the finding again unless the code makes it worse. List the
+unresolved threads, with the link to the first comment of each, and resolve
+one by its id with:
+
+```sh
+pr=123  # the pull request number
+gh api graphql --paginate -F n="$pr" -f query='query($n: Int!, $endCursor: String) {
+  repository(owner: "gql-go", name: "otelgql") {
+    pullRequest(number: $n) {
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes { id isResolved comments(first: 1) { nodes { author { login } url } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}' --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) |
+  "\(.id) \(.comments.nodes[0].author.login) \(.comments.nodes[0].url)"'
+
+thread=PRRT_xxx  # an id printed above
+gh api graphql -f id="$thread" -f query='mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) { thread { isResolved } }
+}'
+```
+
+Do not comment `/review` after each push. Ask for a review, after pushing,
+only when:
+
+- the pull request has no PR-Agent review yet and gets no automatic one, such
+  as when it comes from a fork, was opened by a bot or targets a `release-*`
+  branch;
+- a Go file other than a test changed since the commit PR-Agent last reviewed,
+  fixes to its findings included, whichever review it was. Changes that came
+  from the base branch do not count. Ask once for each round of changes, when
+  no more are planned, the checks pass and all threads are resolved. Changes to
+  documentation or tests alone need no other review.
+
+The rounds end with the first review that leads to no change in such a file.
+
+PR-Agent's review comment records the commit it last reviewed as `head_sha`,
+in the hidden `last_run` data. These commands print an id of the Go changes of
+the pull request at that commit and at `HEAD`; another review is needed when
+the ids differ. Run them where `origin` is this repository, with the base branch
+of the pull request when it is not `master`:
+
+```sh
+git fetch origin master <head_sha>
+for c in <head_sha> HEAD; do
+  echo "$c $(git diff "origin/master...$c" -- '*.go' ':!*_test.go' | git patch-id --verbatim)"
+done
+```
+
+Merging depends on the threads and not on PR-Agent's summary, which keeps
+listing resolved findings as active until a complete review runs again.
+
+Only someone with write access can request a review; a contributor without it
+asks a maintainer to. In Git Bash on Windows, run `gh` with
+`MSYS_NO_PATHCONV=1`, or the shell turns `/review` into a path.
 
 ## Code review rules
 
