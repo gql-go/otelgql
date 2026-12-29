@@ -1,0 +1,113 @@
+# AGENTS.md
+
+Guidance for anyone changing this repository, human or AI agent. Read it before
+opening a pull request. [README.md](README.md) describes the package, and
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the contribution process.
+
+Bugs and feature requests go to issues. Questions and design discussions go to
+[GitHub Discussions](https://github.com/orgs/gql-go/discussions). Agree on the
+design in an issue before starting a large change.
+
+## Project
+
+`github.com/gql-go/otelgql` records OpenTelemetry traces and metrics of
+[`gql-go/graphql`](https://github.com/gql-go/graphql) schemas. It is a module of
+its own so that the library does not depend on OpenTelemetry, and it uses only
+the exported API of the library: what the hooks cannot tell is asked for there.
+
+## Rules
+
+1. **Compatibility.** Changes to the exported API are additive: never remove an
+   exported symbol or change its signature. CI checks it against the base
+   branch.
+2. **Private by default.** No attribute has the values of variables, not even
+   behind an option. What may hold a value that a client or a resolver chose,
+   such as the text of the document, the message of an error, which may quote a
+   variable, or an alias, is recorded only behind an option that is off by
+   default, and a test pins that it is not recorded without it. The name of the
+   operation is an attribute of its span on purpose.
+3. **Bounded metrics.** The attributes of a metric take their values from the
+   schema, from the code of the application, such as the name of a loader, or
+   from a fixed list. One that a client chooses, such as the name of the
+   operation, is opt-in.
+4. **Names.** Names follow the released
+   [semantic conventions](https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/),
+   then their draft. The others are all in `names.go`. A change to a recorded
+   name or to a default breaks dashboards: it needs a minor release and a line
+   in its notes that says what to change.
+5. **Cost.** A request that is not sampled does no work for spans beyond
+   starting them, and its fields run no hook. Report `BenchmarkDo` before and
+   after a change to what runs for each request.
+6. **Dependencies.** Only `gql-go/graphql` and the OpenTelemetry API; the SDK is
+   for tests. A release requires released versions of both, not a
+   pseudo-version or a `replace` directive.
+
+## Go version
+
+The minimum supported Go version is the one in `go.mod`, the same as in
+`gql-go/graphql`. Do not change the `go` directive or add a `toolchain` line as
+a side effect of local tooling.
+
+## Build and test
+
+```sh
+go vet ./...
+go test ./...
+go test -race ./...
+golangci-lint run
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+.github/scripts/apidiff.sh origin/master
+go test -run '^$' -bench . ./...
+```
+
+CI runs all of them but the benchmark, tests with the minimum Go version and
+the latest one, and checks the title of the pull request.
+
+## Code conventions
+
+- Every feature and every fix comes with a test, error paths included.
+- Format the code with `gofmt`. Do not reformat, rename or reorder code you are
+  not otherwise changing.
+- Comments follow [Go Doc Comments](https://go.dev/doc/comment): every exported
+  symbol has one that starts with its name and states its contract in one to
+  three sentences. Inline comments explain why, in one or two lines, in plain
+  ASCII. No history or process in comments.
+
+## Commits and pull requests
+
+- Titles follow [Conventional Commits](https://www.conventionalcommits.org/):
+  `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `ci:`, `chore:`.
+  Breaking changes (`!`) are not accepted.
+- Every change reaches `master` through a pull request, which needs green CI
+  and one approval from a maintainer other than the author, and is
+  squash-merged: its title becomes the commit subject.
+- Contributions made with AI tools are welcome. The author is responsible for
+  every line, and ticks the AI-assistance box in the pull request template when
+  the tool wrote a substantial part of the change.
+- Before each push, review the change against the
+  [code review rules](#code-review-rules). A change an AI agent wrote is
+  reviewed by a session that did not write it. Fix or answer each finding, and
+  state the result in the pull request description.
+
+## Code review rules
+
+For each finding, give the file and line, the defect, a concrete failure
+scenario and the minimal fix; report a suspicion with no such scenario as
+unverified. Most severe first:
+
+1. **Correctness.** A span that is started and never ended, or ended twice; a
+   data race, since hooks run concurrently for concurrent requests, fields and
+   batches; a panic, which becomes an error of the request; a wrong parent.
+2. **The rules above**: compatibility, privacy, bounded metrics, names, cost and
+   dependencies.
+3. **Tests present**, and able to fail for what their names claim.
+4. **Docs.** A change to what is recorded, or an option, updates the README.
+5. **Scope and simplicity.** Every changed line traces to the task; no
+   speculative abstraction.
+
+## Versions
+
+Releases follow [semantic versioning](https://semver.org/) within `v0`: new
+features are a minor release, fixes only a patch. The README states the version
+of `gql-go/graphql` that each one needs. Tags are immutable: withdraw a bad
+release with a `retract` directive in a new version.

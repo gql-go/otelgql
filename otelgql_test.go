@@ -1,0 +1,802 @@
+package otelgql_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gql-go/graphql"
+	"github.com/gql-go/graphql/language/parser"
+	"github.com/gql-go/otelgql"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+)
+
+const secret = "s3cret"
+
+// telemetry collects what an extension records.
+type telemetry struct {
+	t      testing.TB
+	spans  *tracetest.SpanRecorder
+	tracer *sdktrace.TracerProvider
+	reader *sdkmetric.ManualReader
+	schema graphql.Schema
+}
+
+func newTelemetry(t testing.TB, sampler sdktrace.Sampler, opts ...otelgql.Option) *telemetry {
+	t.Helper()
+	tel := &telemetry{t: t, spans: tracetest.NewSpanRecorder(), reader: sdkmetric.NewManualReader()}
+	tel.tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(tel.spans), sdktrace.WithSampler(sampler))
+	opts = append([]otelgql.Option{
+		otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))),
+	}, opts...)
+	tel.schema = newSchema(t, otelgql.New(opts...))
+	return tel
+}
+
+func (tel *telemetry) do(query string, change ...func(*graphql.Params)) *graphql.Result {
+	p := graphql.Params{Schema: tel.schema, RequestString: query, Context: context.Background()}
+	for _, c := range change {
+		c(&p)
+	}
+	return graphql.Do(p)
+}
+
+// span returns the only ended span with the name.
+func (tel *telemetry) span(name string) sdktrace.ReadOnlySpan {
+	tel.t.Helper()
+	var found []sdktrace.ReadOnlySpan
+	for _, span := range tel.spans.Ended() {
+		if span.Name() == name {
+			found = append(found, span)
+		}
+	}
+	if len(found) != 1 {
+		tel.t.Fatalf("%d spans named %q, want 1; all: %v", len(found), name, tel.names())
+	}
+	return found[0]
+}
+
+func (tel *telemetry) names() []string {
+	names := []string{}
+	for _, span := range tel.spans.Ended() {
+		names = append(names, span.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (tel *telemetry) expectNames(want ...string) {
+	tel.t.Helper()
+	if got := tel.names(); !slices.Equal(got, want) {
+		tel.t.Errorf("spans %q, want %q", got, want)
+	}
+	if started, ended := len(tel.spans.Started()), len(tel.spans.Ended()); started != ended {
+		tel.t.Errorf("%d spans started and %d ended", started, ended)
+	}
+}
+
+// points returns the data points of a metric as "count attributes".
+func (tel *telemetry) points(name string) []string {
+	tel.t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := tel.reader.Collect(context.Background(), &data); err != nil {
+		tel.t.Fatal(err)
+	}
+	points := []string{}
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != name {
+				continue
+			}
+			switch d := m.Data.(type) {
+			case metricdata.Histogram[float64]:
+				for _, p := range d.DataPoints {
+					points = append(points, fmt.Sprint(p.Count, " ", encode(p.Attributes)))
+				}
+			case metricdata.Histogram[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, fmt.Sprint(p.Count, " sum=", p.Sum, " ", encode(p.Attributes)))
+				}
+			}
+		}
+	}
+	slices.Sort(points)
+	return points
+}
+
+// seconds returns the sum of a metric of durations.
+func (tel *telemetry) seconds(name string) float64 {
+	tel.t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := tel.reader.Collect(context.Background(), &data); err != nil {
+		tel.t.Fatal(err)
+	}
+	sum := 0.0
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if d, ok := m.Data.(metricdata.Histogram[float64]); ok && m.Name == name {
+				for _, p := range d.DataPoints {
+					sum += p.Sum
+				}
+			}
+		}
+	}
+	return sum
+}
+
+func (tel *telemetry) expectPoints(name string, want ...string) {
+	tel.t.Helper()
+	if got := tel.points(name); !slices.Equal(got, want) {
+		tel.t.Errorf("%s: %q, want %q", name, got, want)
+	}
+}
+
+func encode(set attribute.Set) string { return set.Encoded(attribute.DefaultEncoder()) }
+
+func attrs(span sdktrace.ReadOnlySpan) string { return encode(attribute.NewSet(span.Attributes()...)) }
+
+func expectAttrs(t *testing.T, span sdktrace.ReadOnlySpan, want string) {
+	t.Helper()
+	if got := attrs(span); got != want {
+		t.Errorf("attributes of %q:\n got %s\nwant %s", span.Name(), got, want)
+	}
+}
+
+type user struct {
+	ID int `json:"id"`
+}
+
+// newSchema has a field for each behaviour the extension observes.
+func newSchema(t testing.TB, ext ...graphql.Extension) graphql.Schema {
+	t.Helper()
+	loader := graphql.NewLoaderWithConfig(func(ctx context.Context, keys []int) []graphql.LoaderResult[string] {
+		inner(ctx, "fetch")
+		out := make([]graphql.LoaderResult[string], len(keys))
+		for i, key := range keys {
+			out[i].Value = fmt.Sprint("team ", key)
+			if key == 3 {
+				out[i].Err = errors.New("no team for " + secret)
+			}
+		}
+		return out
+	}, graphql.LoaderConfig{Name: "teams"})
+	userType := graphql.NewObject(graphql.ObjectConfig{Name: "User", Fields: graphql.Fields{
+		"id": {Type: graphql.Int},
+		"posts": {Type: graphql.Int, BatchResolve: func(calls []graphql.ResolveParams) []graphql.BatchResult {
+			inner(calls[0].Context, "posts")
+			out := make([]graphql.BatchResult, len(calls))
+			for i := range calls {
+				out[i].Value = i
+			}
+			return out
+		}},
+		"broken": {Type: graphql.Int, BatchResolve: func([]graphql.ResolveParams) []graphql.BatchResult {
+			panic(secret)
+		}},
+		"team": {Type: graphql.String, Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+			return loader.Load(p, p.Source.(user).ID)
+		}},
+	}})
+	argument := graphql.FieldConfigArgument{"in": {Type: graphql.Int}}
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"hello": {Type: graphql.String, Args: argument, Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+			inner(p.Context, "hello")
+			return "world", nil
+		}},
+		"plain": {Type: graphql.String},
+		"fail": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, errors.New("failed with " + secret)
+		}},
+		"panics": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			panic(secret)
+		}},
+		"required": {Type: graphql.NewNonNull(graphql.String), Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, nil
+		}},
+		"users": {Type: graphql.NewList(userType), Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return []user{{1}, {2}, {3}}, nil
+		}},
+		"nested": {Type: graphql.String, Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+			document, err := parser.Parse(parser.ParseParams{Source: "query Inner { hello }"})
+			if err != nil {
+				return nil, err
+			}
+			result := graphql.Execute(graphql.ExecuteParams{Schema: p.Info.Schema, AST: document, Context: p.Context})
+			if result.HasErrors() {
+				return nil, result.Errors[0]
+			}
+			return "done", nil
+		}},
+	}})
+	subscription := graphql.NewObject(graphql.ObjectConfig{Name: "Subscription", Fields: graphql.Fields{
+		"tick": {
+			Type:    graphql.Int,
+			Resolve: func(p graphql.ResolveParams) (interface{}, error) { return p.Source, nil },
+			Subscribe: func(graphql.ResolveParams) (interface{}, error) {
+				events := make(chan interface{}, 2)
+				events <- 1
+				events <- 2
+				close(events)
+				return events, nil
+			},
+		},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Subscription: subscription, Extensions: ext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schema
+}
+
+// inner starts a span with the context of a resolver, as a database client does.
+func inner(ctx context.Context, name string) {
+	_, span := trace.SpanFromContext(ctx).TracerProvider().Tracer("inner").Start(ctx, "inner "+name)
+	span.End()
+}
+
+func expectChild(t *testing.T, child, parent sdktrace.ReadOnlySpan) {
+	t.Helper()
+	if child.Parent().SpanID() != parent.SpanContext().SpanID() {
+		t.Errorf("the parent of %q is not %q", child.Name(), parent.Name())
+	}
+}
+
+func TestOperation(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	ctx, server := tel.tracer.Tracer("http").Start(context.Background(), "POST /graphql")
+	result := tel.do("query Get($in: Int) { hello(in: $in) }", func(p *graphql.Params) {
+		p.Context, p.VariableValues = ctx, map[string]interface{}{"in": 1}
+	})
+	server.End()
+	if result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	tel.expectNames("POST /graphql", "inner hello", "query")
+	span := tel.span("query")
+	expectChild(t, span, tel.span("POST /graphql"))
+	expectChild(t, tel.span("inner hello"), span)
+	expectAttrs(t, span, "graphql.operation.name=Get,graphql.operation.type=query")
+	if span.SpanKind() != trace.SpanKindServer || span.Status().Code != codes.Unset {
+		t.Errorf("kind %v, status %v", span.SpanKind(), span.Status())
+	}
+	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+}
+
+func TestOperationName(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithOperationNameInSpanName(), otelgql.WithOperationNameInMetrics())
+	tel.do("query Get { plain }")
+	tel.do("{ plain }")
+	tel.expectNames("query", "query Get")
+	tel.expectPoints("graphql.server.request.duration",
+		"1 graphql.operation.name=Get,graphql.operation.type=query", "1 graphql.operation.type=query")
+}
+
+func TestErrors(t *testing.T) {
+	for name, test := range map[string]struct {
+		query     string
+		variables map[string]interface{}
+		cancelled bool
+		span      string
+		attrs     string
+		point     string
+	}{
+		"syntax": {query: `{ hello(in: "` + secret + `" }`, span: "GraphQL Operation",
+			attrs: "error.type=syntax,graphql.response.error_count=1", point: "error.type=syntax"},
+		"validation": {query: `{ hello(in: "` + secret + `") }`, span: "GraphQL Operation",
+			attrs: "error.type=validation,graphql.response.error_count=1", point: "error.type=validation"},
+		"variables": {query: "query($in: Int) { hello(in: $in) }", variables: map[string]interface{}{"in": secret}, span: "query",
+			attrs: "error.type=variables,graphql.operation.type=query,graphql.response.error_count=1",
+			point: "error.type=variables,graphql.operation.type=query"},
+		"resolver": {query: "{ plain fail }", span: "query",
+			attrs: "error.type=resolver,graphql.operation.type=query,graphql.response.error_count=1",
+			point: "error.type=resolver,graphql.operation.type=query"},
+		"panic": {query: "{ fail panics }", span: "query",
+			attrs: "error.type=panic,graphql.operation.type=query,graphql.response.error_count=2",
+			point: "error.type=panic,graphql.operation.type=query"},
+		"execution": {query: "{ required }", span: "query",
+			attrs: "error.type=execution,graphql.operation.type=query,graphql.response.error_count=1",
+			point: "error.type=execution,graphql.operation.type=query"},
+		"context": {query: "{ plain }", cancelled: true, span: "query",
+			attrs: "error.type=context,graphql.operation.type=query,graphql.response.error_count=1",
+			point: "error.type=context,graphql.operation.type=query"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, cached := range []bool{false, true} {
+				tel := newTelemetry(t, sdktrace.AlwaysSample())
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if test.cancelled {
+					cancel()
+				}
+				cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+				request := func(p *graphql.Params) {
+					p.Context, p.VariableValues = ctx, test.variables
+					if cached {
+						p.PlanCache = cache
+					}
+				}
+				point := "1 " + test.point
+				if cached {
+					// The request below is served from the cache.
+					tel.do(test.query, request)
+					tel.spans.Reset()
+					point = "2 " + test.point
+				}
+				result := tel.do(test.query, request)
+				if !result.HasErrors() {
+					t.Fatal("no errors")
+				}
+				tel.expectNames(test.span)
+				span := tel.span(test.span)
+				expectAttrs(t, span, test.attrs)
+				if span.Status() != (sdktrace.Status{Code: codes.Error}) {
+					t.Errorf("status %v", span.Status())
+				}
+				if len(span.Events()) != len(result.Errors) {
+					t.Errorf("%d events for %d errors", len(span.Events()), len(result.Errors))
+				}
+				if recorded := fmt.Sprint(span.Events(), span.Attributes()); strings.Contains(recorded, secret) {
+					t.Errorf("a value was recorded: %s", recorded)
+				}
+				tel.expectPoints("graphql.server.request.duration", point)
+			}
+		})
+	}
+}
+
+func TestErrorEvents(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithErrorMessages(), otelgql.WithFieldPaths())
+	tel.do("{ users { team } }")
+	events := tel.span("query").Events()
+	if len(events) != 1 {
+		t.Fatalf("%d events, want 1", len(events))
+	}
+	want := "error.type=resolver,graphql.error.message=no team for s3cret,graphql.field.name=team,graphql.field.path=users[2].team"
+	if got := encode(attribute.NewSet(events[0].Attributes...)); got != want {
+		t.Errorf("event %q, want %q", got, want)
+	}
+
+	var query strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&query, "a%d: fail ", i)
+	}
+	tel = newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ " + query.String() + "}")
+	if events := tel.span("query").Events(); len(events) != 10 {
+		t.Errorf("%d events for 40 errors, want 10", len(events))
+	}
+	if got := attrs(tel.span("query")); !strings.Contains(got, "error_count=40") {
+		t.Errorf("attributes %s", got)
+	}
+}
+
+func TestValidationRule(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ missing }")
+	want := "error.type=validation,graphql.error.rule=FieldsOnCorrectTypeRule"
+	if got := encode(attribute.NewSet(tel.span("GraphQL Operation").Events()[0].Attributes...)); got != want {
+		t.Errorf("event %q, want %q", got, want)
+	}
+}
+
+func TestDocument(t *testing.T) {
+	query := `{ hello }`
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil))
+	tel.do(query)
+	expectAttrs(t, tel.span("query"), "graphql.document={ hello },graphql.operation.type=query")
+
+	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(document string) string {
+		return strings.ReplaceAll(document, secret, "?")
+	}))
+	tel.do(secret)
+	if got := attrs(tel.span("GraphQL Operation")); !strings.HasPrefix(got, "error.type=syntax,graphql.document=?,") {
+		t.Errorf("attributes %s", got)
+	}
+
+	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(string) string { return "" }))
+	tel.do(query)
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query")
+}
+
+func TestBatches(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ users { posts team } }")
+	tel.expectNames("GraphQL Batch User.posts", "GraphQL Batch teams", "inner fetch", "inner posts", "query")
+	posts, teams := tel.span("GraphQL Batch User.posts"), tel.span("GraphQL Batch teams")
+	expectChild(t, posts, tel.span("query"))
+	expectChild(t, teams, tel.span("query"))
+	expectChild(t, tel.span("inner posts"), posts)
+	expectChild(t, tel.span("inner fetch"), teams)
+	expectAttrs(t, posts, "graphql.batch.kind=field,graphql.batch.name=User.posts,graphql.batch.size=3")
+	expectAttrs(t, teams, "error.type=resolver,graphql.batch.failed_count=1,graphql.batch.kind=loader,graphql.batch.name=teams,graphql.batch.size=3")
+	if status := teams.Status(); status != (sdktrace.Status{Code: codes.Error}) {
+		t.Errorf("status %v", status)
+	}
+	tel.expectPoints("graphql.batch.duration",
+		"1 error.type=resolver,graphql.batch.kind=loader,graphql.batch.name=teams",
+		"1 graphql.batch.kind=field,graphql.batch.name=User.posts")
+	tel.expectPoints("graphql.batch.size",
+		"1 sum=3 graphql.batch.kind=field,graphql.batch.name=User.posts",
+		"1 sum=3 graphql.batch.kind=loader,graphql.batch.name=teams")
+}
+
+func TestBatchPanic(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ users { broken } }")
+	expectAttrs(t, tel.span("GraphQL Batch User.broken"),
+		"error.type=panic,graphql.batch.failed_count=3,graphql.batch.kind=field,graphql.batch.name=User.broken,graphql.batch.size=3")
+}
+
+func TestFieldSpans(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages())
+	tel.do("{ plain hello fail users { id posts } }")
+	tel.expectNames("GraphQL Batch User.posts", "Query.fail", "Query.hello", "Query.users", "inner hello", "inner posts", "query")
+	expectChild(t, tel.span("Query.hello"), tel.span("query"))
+	expectChild(t, tel.span("inner hello"), tel.span("Query.hello"))
+	expectChild(t, tel.span("GraphQL Batch User.posts"), tel.span("Query.users"))
+	fail := tel.span("Query.fail")
+	expectAttrs(t, fail, "error.type=resolver,graphql.field.name=fail,graphql.field.parent_type=Query,graphql.field.schema_coordinate=Query.fail")
+	if want := (sdktrace.Status{Code: codes.Error, Description: "failed with s3cret"}); fail.Status() != want {
+		t.Errorf("status %v, want %v", fail.Status(), want)
+	}
+}
+
+func TestFieldPaths(t *testing.T) {
+	query := "{ " + secret + ": fail }"
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))
+	tel.do(query)
+	event := encode(attribute.NewSet(tel.span("query").Events()[0].Attributes...))
+	if event != "error.type=resolver,graphql.field.name=fail" {
+		t.Errorf("event %s", event)
+	}
+	for _, span := range tel.spans.Ended() {
+		if recorded := fmt.Sprint(span.Name(), span.Attributes(), span.Events(), span.Status()); strings.Contains(recorded, secret) {
+			t.Errorf("an alias was recorded: %s", recorded)
+		}
+	}
+
+	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil), otelgql.WithFieldPaths())
+	tel.do(query)
+	event = encode(attribute.NewSet(tel.span("query").Events()[0].Attributes...))
+	want := "graphql.field.path=" + secret
+	if field := attrs(tel.span("Query.fail")); !strings.Contains(field, want) || !strings.Contains(event, want) {
+		t.Errorf("span %s, event %s", field, event)
+	}
+}
+
+func TestPanicInOptions(t *testing.T) {
+	var reported []string
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { reported = append(reported, err.Error()) }))
+	defer otel.SetErrorHandler(previous)
+	tel := newTelemetry(t, sdktrace.AlwaysSample(),
+		otelgql.WithDocument(func(document string) string { panic(document) }),
+		otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { panic("filter") }))
+	if result := tel.do("{ plain }"); result.HasErrors() {
+		t.Error(result.Errors)
+	}
+	tel.do("{ missing }")
+	tel.expectNames("GraphQL Operation", "query")
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query")
+	document := "otelgql: the function of WithDocument panicked with a string"
+	if want := []string{document, "otelgql: the function of WithFieldSpans panicked with a string", document}; !slices.Equal(reported, want) {
+		t.Errorf("reported %q, want %q", reported, want)
+	}
+}
+
+// nilError is an error whose methods panic for a nil pointer.
+type nilError struct{ err error }
+
+func (e *nilError) Error() string { return e.err.Error() }
+
+func (e *nilError) Unwrap() error { return e.err }
+
+func TestPanicInError(t *testing.T) {
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
+	defer otel.SetErrorHandler(previous)
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages())
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"field": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, (*nilError)(nil)
+		}},
+		"batch": {Type: graphql.String, BatchResolve: func([]graphql.ResolveParams) []graphql.BatchResult {
+			return []graphql.BatchResult{{Err: (*nilError)(nil)}}
+		}},
+	}})
+	plain, err := graphql.NewSchema(graphql.SchemaConfig{Query: query})
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages()),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"{ field }", "{ batch }"} {
+		result := tel.do(query, func(p *graphql.Params) { p.Schema = schema })
+		want := tel.do(query, func(p *graphql.Params) { p.Schema = plain })
+		if got, want := fmt.Sprint(result.Data, result.Errors), fmt.Sprint(want.Data, want.Errors); got != want {
+			t.Errorf("%s: %s with the extension, %s without", query, got, want)
+		}
+	}
+	tel.expectNames("GraphQL Batch Query.batch", "Query.field", "query", "query")
+	for _, name := range []string{"GraphQL Batch Query.batch", "Query.field"} {
+		if got := attrs(tel.span(name)); !strings.HasPrefix(got, "error.type=resolver,") {
+			t.Errorf("attributes of %q: %s", name, got)
+		}
+	}
+}
+
+// dropFields is a sampler that drops the spans of fields.
+type dropFields struct{ sdktrace.Sampler }
+
+func (s dropFields) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if strings.Contains(p.Name, ".") {
+		return sdktrace.NeverSample().ShouldSample(p)
+	}
+	return s.Sampler.ShouldSample(p)
+}
+
+// countedError counts the calls of its Error method.
+type countedError struct{ calls *int }
+
+func (e countedError) Error() string { *e.calls++; return "counted" }
+
+func TestDroppedFieldSpan(t *testing.T) {
+	calls := 0
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"field": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, countedError{&calls}
+		}},
+	}})
+	count := func(ext ...graphql.Extension) int {
+		schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: ext})
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls = 0
+		graphql.Do(graphql.Params{Schema: schema, RequestString: "{ field }"})
+		return calls
+	}
+	tel := newTelemetry(t, dropFields{sdktrace.AlwaysSample()})
+	got := count(otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil), otelgql.WithErrorMessages()))
+	if want := count(); got != want {
+		t.Errorf("Error called %d times, want %d as without the extension", got, want)
+	}
+	tel.expectNames("query")
+}
+
+// slowEnd is a span processor that takes long to export a span.
+type slowEnd struct {
+	sdktrace.SpanProcessor
+	delay time.Duration
+}
+
+func (p slowEnd) OnEnd(sdktrace.ReadOnlySpan) { time.Sleep(p.delay) }
+
+func TestDurationWithoutExport(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	for query, name := range map[string]string{
+		"{ plain }":            "graphql.server.request.duration",
+		"{ missing }":          "graphql.server.request.duration",
+		"{ users { broken } }": "graphql.batch.duration",
+	} {
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		tel.tracer.RegisterSpanProcessor(slowEnd{tracetest.NewSpanRecorder(), delay})
+		tel.do(query)
+		if seconds := tel.seconds(name); len(tel.points(name)) != 1 || seconds >= delay.Seconds() {
+			t.Errorf("%s: %s is %vs, want less than the %v of the export", query, name, seconds, delay)
+		}
+	}
+}
+
+// second is an extension with a name of its own.
+type second struct{ *otelgql.Extension }
+
+func (second) Name() string { return "second" }
+
+func TestTwoExtensions(t *testing.T) {
+	tel, other := newTelemetry(t, sdktrace.AlwaysSample()), newTelemetry(t, sdktrace.AlwaysSample())
+	tel.schema.AddExtensions(second{otelgql.New(otelgql.WithTracerProvider(other.tracer))})
+	tel.do("subscription { tick }")
+	tel.expectNames("subscription")
+	other.expectNames("subscription")
+}
+
+func TestSharedOptions(t *testing.T) {
+	opts := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithFieldSpans(nil)}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { otelgql.New(opts...) })
+	}
+	wg.Wait()
+}
+
+func TestFieldSpanFilter(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(func(info *graphql.ResolveInfo) bool {
+		return info.FieldName == "id"
+	}))
+	tel.do("{ users { id } }")
+	tel.expectNames("User.id", "User.id", "User.id", "query")
+}
+
+func TestDiscardedField(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))
+	release := make(chan struct{})
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"slow": {Type: graphql.String, Concurrency: graphql.FieldConcurrencyOn, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			<-release
+			return nil, nil
+		}},
+		"required": {Type: graphql.NewNonNull(graphql.String), Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			return nil, errors.New("failed")
+		}},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tel.do("{ slow required }", func(p *graphql.Params) { p.Schema = schema })
+	close(release)
+	tel.expectNames("Query.required", "Query.slow", "query")
+	slow := tel.span("Query.slow")
+	if got := attrs(slow); !strings.HasPrefix(got, "graphql.field.discarded=true,") || slow.Status().Code != codes.Unset {
+		t.Errorf("attributes %s, status %v", got, slow.Status())
+	}
+}
+
+// broken is an extension that fails after the one under test started.
+type broken struct{ *otelgql.Extension }
+
+func (broken) Name() string { return "broken" }
+
+func (broken) ResolveFieldDidStart(context.Context, *graphql.ResolveInfo) (context.Context, graphql.ResolveFieldFinishFunc) {
+	panic("broken")
+}
+
+func (broken) OperationDidStart(ctx context.Context, _ graphql.OperationInfo) (context.Context, graphql.OperationHooks) {
+	return ctx, graphql.OperationHooks{}
+}
+
+func (broken) ExecutionDidStart(ctx context.Context) (context.Context, graphql.ExecutionFinishFunc) {
+	return ctx, func(*graphql.Result) {}
+}
+
+func TestErrorOfUnknownKind(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.schema.AddExtensions(broken{otelgql.New()})
+	tel.do("{ plain }")
+	tel.expectPoints("graphql.server.request.duration", "1 error.type=_OTHER,graphql.operation.type=query")
+}
+
+func TestUnsampled(t *testing.T) {
+	called := false
+	tel := newTelemetry(t, sdktrace.NeverSample(),
+		otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { called = true; return true }),
+		otelgql.WithDocument(func(string) string { called = true; return "" }))
+	tel.do("{ hello users { posts } }")
+	tel.do("{ missing }")
+	tel.do("{ users { team } }")
+	tel.expectNames()
+	if called {
+		t.Error("work done for a request that is not sampled")
+	}
+	tel.expectPoints("graphql.server.request.duration",
+		"1 error.type=resolver,graphql.operation.type=query", "1 error.type=validation", "1 graphql.operation.type=query")
+	tel.expectPoints("graphql.batch.duration",
+		"1 error.type=resolver,graphql.batch.kind=loader,graphql.batch.name=teams",
+		"1 graphql.batch.kind=field,graphql.batch.name=User.posts")
+}
+
+func TestNestedExecution(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithOperationNameInSpanName(), otelgql.WithDocument(nil))
+	if result := tel.do("query Outer { nested }"); result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	outer, nested := tel.span("query Outer"), tel.span("query Inner")
+	expectChild(t, nested, outer)
+	expectChild(t, tel.span("inner hello"), nested)
+	if got := attrs(nested); !strings.Contains(got, "graphql.document=query Inner { hello }") {
+		t.Errorf("attributes %s", got)
+	}
+}
+
+func TestSubscriptionEvents(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	ctx, socket := tel.tracer.Tracer("http").Start(context.Background(), "socket")
+	for result := range graphql.Subscribe(graphql.Params{Schema: tel.schema, RequestString: "subscription Ticks { tick }", Context: ctx}) {
+		if result.HasErrors() {
+			t.Fatal(result.Errors)
+		}
+	}
+	socket.End()
+	tel.expectNames("GraphQL Subscription Event", "GraphQL Subscription Event", "socket")
+	for _, span := range tel.spans.Ended() {
+		if span.Name() == "socket" {
+			continue
+		}
+		if span.Parent().IsValid() || len(span.Links()) != 1 || span.Links()[0].SpanContext.SpanID() != socket.SpanContext().SpanID() {
+			t.Errorf("parent %v, links %v", span.Parent(), span.Links())
+		}
+		expectAttrs(t, span, "graphql.operation.name=Ticks,graphql.operation.type=subscription")
+	}
+	tel.expectPoints("graphql.server.request.duration")
+	tel.expectPoints("graphql.server.subscription.event.duration", "2 graphql.operation.type=subscription")
+}
+
+func TestConcurrentRequests(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))
+	cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			tel.do("{ hello users { posts team } }", func(p *graphql.Params) { p.PlanCache = cache })
+		})
+	}
+	wg.Wait()
+	tel.expectPoints("graphql.server.request.duration", "50 error.type=resolver,graphql.operation.type=query")
+	if started, ended := len(tel.spans.Started()), len(tel.spans.Ended()); started != ended {
+		t.Errorf("%d spans started and %d ended", started, ended)
+	}
+}
+
+func TestGlobalProviders(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	// Not the previous ones: the defaults delegate to those set below for good.
+	defer func() {
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
+		otel.SetMeterProvider(metricnoop.NewMeterProvider())
+	}()
+	otel.SetTracerProvider(tel.tracer)
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))
+	schema := newSchema(t, otelgql.New())
+	result := tel.do("{ plain }", func(p *graphql.Params) { p.Schema = schema })
+	if result.HasErrors() || result.Extensions != nil {
+		t.Errorf("errors %v, extensions %v", result.Errors, result.Extensions)
+	}
+	tel.expectNames("query")
+	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+}
+
+func BenchmarkDo(b *testing.B) {
+	run := func(b *testing.B, schema graphql.Schema) {
+		b.ReportAllocs()
+		cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+		for b.Loop() {
+			result := graphql.Do(graphql.Params{Schema: schema, RequestString: "query Get { plain users { id posts } }", PlanCache: cache})
+			if result.HasErrors() {
+				b.Fatal(result.Errors)
+			}
+		}
+	}
+	sampled := func(sampler sdktrace.Sampler, opts ...otelgql.Option) graphql.Schema {
+		return newSchema(b, otelgql.New(append(opts,
+			otelgql.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSampler(sampler))),
+			otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))))...))
+	}
+	b.Run("none", func(b *testing.B) { run(b, newSchema(b)) })
+	b.Run("noProvider", func(b *testing.B) { run(b, newSchema(b, otelgql.New())) })
+	b.Run("unsampled", func(b *testing.B) { run(b, sampled(sdktrace.NeverSample())) })
+	b.Run("sampled", func(b *testing.B) { run(b, sampled(sdktrace.AlwaysSample())) })
+	b.Run("fields", func(b *testing.B) { run(b, sampled(sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))) })
+}
