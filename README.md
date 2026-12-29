@@ -31,6 +31,11 @@ request in `graphql.Params.Context`, so that the spans join its trace.
 | Loader | `GraphQL DataLoader Batch`, followed by the name of the loader | Each fetch of a `Loader` |
 | Field | `User.name` | Only with `WithFieldSpans` |
 
+The span of a batch resolver has `graphql.field.schema_coordinate` and
+`graphql.batch.size`, and that of a loader `graphql.dataloader.name` and
+`graphql.dataloader.batch.size`. When some of its calls or keys fail, either has
+their number in `graphql.batch.failed_count`.
+
 Without a filter, `WithFieldSpans` selects the fields to which the application
 gave a `Resolve` function, so those that `ObjectOf` derives from a struct have no
 span.
@@ -44,7 +49,8 @@ span tells what it is in `graphql.processing.type`: `request`,
 Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
 
-A span with errors has the status `Error`, the `error.type` attribute, the
+A span with errors has the status `Error` and the `error.type` attribute. That
+of an operation or of a subscription event also has the
 number of errors in `graphql.error.count`, and an
 event for each of the first 10 errors with its type, and the name of its field
 or its validation rule.

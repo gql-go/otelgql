@@ -293,9 +293,7 @@ func TestSpanKind(t *testing.T) {
 			t.Errorf("%s: kind %v, want %v", span.Name(), span.SpanKind(), want[span.Name()])
 		}
 	}
-	if len(tel.spans.Ended()) != 4 {
-		t.Errorf("spans %v", tel.names())
-	}
+	tel.expectNames("GraphQL Operation", "GraphQL Subscription Event", "GraphQL Subscription Event", "query")
 
 	tel = newTelemetry(t, sdktrace.AlwaysSample())
 	tel.do("{ missing }")

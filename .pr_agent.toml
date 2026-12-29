@@ -34,10 +34,13 @@ correctness, compatibility, privacy or bounded metrics rules below is P1.
 - Names: names follow the released OpenTelemetry semantic conventions, used
   through the semconv package, then their draft. The span, event, metric and
   attribute names this module defines are all in names.go: flag one defined
-  elsewhere in production code. A
-  changed name or default breaks dashboards: it needs a minor release and a
-  line in its notes that says what to change. The notes are written from the
-  pull requests, so flag a description that does not give that line.
+  elsewhere in production code. The span of an operation is INTERNAL by
+  default, against the released text, by a decision of the maintainers: do
+  not flag it. Once a version is released, a changed name or default breaks
+  dashboards: it needs a minor release and a line in its notes that says what
+  to change. The notes are written from the pull requests, so flag a
+  description that does not give that line. Before the first release, do not
+  ask for that line.
 - Cost: a request that is not sampled does no work for spans beyond what
   starting them needs, and its fields run no hook. Flag work done only for a
   span before checking that it records, such as copying the document; work
