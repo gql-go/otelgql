@@ -181,9 +181,6 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		start, document = req.start, req.document
 	} else {
 		start = time.Now()
-		if loc := info.Definition.Loc; loc != nil && loc.Source != nil {
-			document = string(loc.Source.Body)
-		}
 		if info.Type == "subscription" {
 			// The context is that of the subscription, which may last for
 			// days: each event has a trace of its own, linked to it.
@@ -208,7 +205,10 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 
 	ctx, span := e.tracer.Start(ctx, name, options...)
 	recording := span.IsRecording()
-	if recording {
+	if recording && e.config.document != nil {
+		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
+			document = string(loc.Source.Body)
+		}
 		e.recordDocument(span, document)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration}
@@ -284,8 +284,10 @@ func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (
 		e.batchSize.Record(ctx, int64(info.Size), metric.WithAttributes(attrs...))
 		if err != nil {
 			attrs = append(attrs, resolverErrorType(err))
-			e.recordFailure(span, err)
-			span.SetAttributes(keyBatchFailed.Int(failed))
+			if span.IsRecording() {
+				e.recordFailure(span, err)
+				span.SetAttributes(keyBatchFailed.Int(failed))
+			}
 		}
 		span.End()
 		e.batchDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
