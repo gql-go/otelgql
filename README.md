@@ -43,7 +43,10 @@ or its validation rule.
 `error.type` is one of `syntax`, `validation`, `operation`, `variables`,
 `resolver`, `panic`, `execution`, `context` and `_OTHER`.
 
-The start of a subscription is not recorded, only its events.
+The start of a subscription is not recorded, only its events. A call of
+`graphql.Execute` whose operation cannot be chosen or planned is recorded with a
+duration near zero, since the first hook that it calls is the one that reports
+the failure.
 
 ## Metrics
 

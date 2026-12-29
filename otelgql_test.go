@@ -408,6 +408,11 @@ func TestRejectedOperation(t *testing.T) {
 		tel := newTelemetry(t, sdktrace.AlwaysSample())
 		check(t, tel, tel.do(query, func(p *graphql.Params) { p.OperationName = secret }))
 	})
+	t.Run("no root type", func(t *testing.T) {
+		// The operation is chosen, and cannot be planned.
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		check(t, tel, tel.do("mutation { plain }"))
+	})
 	document, err := parser.Parse(parser.ParseParams{Source: query})
 	if err != nil {
 		t.Fatal(err)
