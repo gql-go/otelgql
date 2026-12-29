@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gql-go/graphql/gqlerrors"
+	"github.com/gql-go/graphql/language/ast"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
@@ -88,13 +89,32 @@ func (e *Extension) recordErrors(span trace.Span, errs []gqlerrors.FormattedErro
 			attrs = append(attrs, keyErrorRule.String(rule))
 		}
 		if len(err.Path) > 0 {
-			attrs = append(attrs, keyFieldPath.String(pathString(err.Path)))
+			if name := fieldName(err); name != "" {
+				attrs = append(attrs, keyFieldName.String(name))
+			}
+			if e.config.fieldPaths {
+				attrs = append(attrs, keyFieldPath.String(pathString(err.Path)))
+			}
 		}
 		if e.config.errorMessages {
 			attrs = append(attrs, keyErrorMessage.String(err.Message))
 		}
 		span.AddEvent(eventError, trace.WithAttributes(attrs...))
 	}
+}
+
+// fieldName returns the name in the schema of the field that err, an error with
+// a path, belongs to, or "" when err does not tell.
+func fieldName(err *gqlerrors.FormattedError) string {
+	located, ok := err.OriginalError().(*gqlerrors.Error)
+	if !ok || located == nil || len(located.Nodes) == 0 {
+		return ""
+	}
+	field, ok := located.Nodes[0].(*ast.Field)
+	if !ok || field == nil || field.Name == nil {
+		return ""
+	}
+	return field.Name.Value
 }
 
 // recordFailure marks the span of a field or batch as failed with err.

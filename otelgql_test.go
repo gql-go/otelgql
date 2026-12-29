@@ -12,6 +12,7 @@ import (
 	"github.com/gql-go/graphql"
 	"github.com/gql-go/graphql/language/parser"
 	"github.com/gql-go/otelgql"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -327,13 +328,13 @@ func TestErrors(t *testing.T) {
 }
 
 func TestErrorEvents(t *testing.T) {
-	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithErrorMessages())
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithErrorMessages(), otelgql.WithFieldPaths())
 	tel.do("{ users { team } }")
 	events := tel.span("query").Events()
 	if len(events) != 1 {
 		t.Fatalf("%d events, want 1", len(events))
 	}
-	want := "error.type=resolver,graphql.error.message=no team for s3cret,graphql.field.path=users[2].team"
+	want := "error.type=resolver,graphql.error.message=no team for s3cret,graphql.field.name=team,graphql.field.path=users[2].team"
 	if got := encode(attribute.NewSet(events[0].Attributes...)); got != want {
 		t.Errorf("event %q, want %q", got, want)
 	}
@@ -417,10 +418,62 @@ func TestFieldSpans(t *testing.T) {
 	expectChild(t, tel.span("inner hello"), tel.span("Query.hello"))
 	expectChild(t, tel.span("GraphQL Batch User.posts"), tel.span("Query.users"))
 	fail := tel.span("Query.fail")
-	expectAttrs(t, fail, "error.type=resolver,graphql.field.name=fail,graphql.field.parent_type=Query,graphql.field.path=fail,graphql.field.schema_coordinate=Query.fail")
+	expectAttrs(t, fail, "error.type=resolver,graphql.field.name=fail,graphql.field.parent_type=Query,graphql.field.schema_coordinate=Query.fail")
 	if want := (sdktrace.Status{Code: codes.Error, Description: "failed with s3cret"}); fail.Status() != want {
 		t.Errorf("status %v, want %v", fail.Status(), want)
 	}
+}
+
+func TestFieldPaths(t *testing.T) {
+	query := "{ " + secret + ": fail }"
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))
+	tel.do(query)
+	event := encode(attribute.NewSet(tel.span("query").Events()[0].Attributes...))
+	if event != "error.type=resolver,graphql.field.name=fail" {
+		t.Errorf("event %s", event)
+	}
+	for _, span := range tel.spans.Ended() {
+		if recorded := fmt.Sprint(span.Name(), span.Attributes(), span.Events(), span.Status()); strings.Contains(recorded, secret) {
+			t.Errorf("an alias was recorded: %s", recorded)
+		}
+	}
+
+	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil), otelgql.WithFieldPaths())
+	tel.do(query)
+	event = encode(attribute.NewSet(tel.span("query").Events()[0].Attributes...))
+	want := "graphql.field.path=" + secret
+	if field := attrs(tel.span("Query.fail")); !strings.Contains(field, want) || !strings.Contains(event, want) {
+		t.Errorf("span %s, event %s", field, event)
+	}
+}
+
+func TestPanicInOptions(t *testing.T) {
+	var reported []string
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { reported = append(reported, err.Error()) }))
+	defer otel.SetErrorHandler(previous)
+	tel := newTelemetry(t, sdktrace.AlwaysSample(),
+		otelgql.WithDocument(func(document string) string { panic(document) }),
+		otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { panic("filter") }))
+	if result := tel.do("{ plain }"); result.HasErrors() {
+		t.Error(result.Errors)
+	}
+	tel.do("{ missing }")
+	tel.expectNames("GraphQL Operation", "query")
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query")
+	document := "otelgql: the function of WithDocument panicked with a string"
+	if want := []string{document, "otelgql: the function of WithFieldSpans panicked with a string", document}; !slices.Equal(reported, want) {
+		t.Errorf("reported %q, want %q", reported, want)
+	}
+}
+
+func TestSharedOptions(t *testing.T) {
+	opts := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithFieldSpans(nil)}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { otelgql.New(opts...) })
+	}
+	wg.Wait()
 }
 
 func TestFieldSpanFilter(t *testing.T) {

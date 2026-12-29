@@ -39,7 +39,8 @@ Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
 
 A span with errors has the status `Error`, the `error.type` attribute, and an
-event for each of the first 10 errors with its type, path and validation rule.
+event for each of the first 10 errors with its type, and the name of its field
+or its validation rule.
 `error.type` is one of `syntax`, `validation`, `operation`, `variables`,
 `resolver`, `panic`, `execution`, `context` and `_OTHER`.
 
@@ -69,11 +70,14 @@ include the requests that are not sampled.
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
 | `WithDocument` | Records the text of the request, after a function redacts it |
 | `WithErrorMessages` | Records the messages of errors |
+| `WithFieldPaths` | Records the path of a field in the result, such as `users[0].name`, in its span and in the events of its errors |
 
 Clients choose operation names, so the first two are for applications that
-know their operations, such as those with persisted queries. Documents and
-error messages may hold values that the client sent, so they are recorded only
-when asked for. The values of variables never are.
+know their operations, such as those with persisted queries. Documents, error
+messages and paths, whose aliases the client chooses, may hold what a client
+sent, so they are recorded only when asked for. No attribute has the values of
+variables, but the message of an error may quote one: that of an invalid
+variable does.
 
 ## Names
 

@@ -3,9 +3,10 @@
 //
 // Add the Extension that New returns to the Extensions of the schema. Each
 // operation then has a span, and so has each call of a BatchResolve function
-// and each fetch of a Loader. The values of variables are never recorded, and
-// the text of the document and the messages of errors only when an option asks
-// for them.
+// and each fetch of a Loader. No attribute has
+// the values of variables, and what may hold something that a client wrote, the
+// text of the document, the messages of errors and the paths of fields, is
+// recorded only when an option asks for it.
 package otelgql
 
 import (
@@ -158,7 +159,7 @@ func (e *Extension) recordDocument(span trace.Span, document string) {
 	if e.config.document == nil || document == "" {
 		return
 	}
-	if document = e.config.document(document); document != "" {
+	if document = e.config.redacted(document); document != "" {
 		span.SetAttributes(semconv.GraphQLDocument(document))
 	}
 }
@@ -183,7 +184,8 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		start = time.Now()
 		if info.Type == "subscription" {
 			// The context is that of the subscription, which may last for
-			// days: each event has a trace of its own, linked to it.
+			// days: each event has a trace of its own, linked to it. So has
+			// one that a transport runs with Execute.
 			kind, name, duration = trace.SpanKindInternal, spanSubscriptionEvent, e.eventDuration
 			options = append(options, trace.WithNewRoot())
 			if parent := trace.SpanContextFromContext(ctx); parent.IsValid() {
@@ -238,7 +240,7 @@ func noFieldFinish(interface{}, error) {}
 
 // ResolveFieldDidStart implements graphql.Extension.
 func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.ResolveInfo) (context.Context, graphql.ResolveFieldFinishFunc) {
-	if e.config.fields == nil || !e.config.fields(info) {
+	if e.config.fields == nil || !e.config.selects(info) {
 		return ctx, noFieldFinish
 	}
 	parent := ""
@@ -246,12 +248,15 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 		parent = info.ParentType.Name()
 	}
 	coordinate := parent + "." + info.FieldName
-	ctx, span := e.tracer.Start(ctx, coordinate, trace.WithAttributes(
+	attrs := []attribute.KeyValue{
 		keyFieldName.String(info.FieldName),
 		keyFieldParentType.String(parent),
 		keyFieldCoordinate.String(coordinate),
-		keyFieldPath.String(pathString(info.Path.AsArray())),
-	))
+	}
+	if e.config.fieldPaths {
+		attrs = append(attrs, keyFieldPath.String(pathString(info.Path.AsArray())))
+	}
+	ctx, span := e.tracer.Start(ctx, coordinate, trace.WithAttributes(attrs...))
 	return ctx, func(_ interface{}, err error) {
 		switch {
 		case errors.Is(err, graphql.ErrFieldDiscarded):

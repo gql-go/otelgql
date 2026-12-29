@@ -20,10 +20,12 @@ the exported API of the library: what the hooks cannot tell is asked for there.
 1. **Compatibility.** Changes to the exported API are additive: never remove an
    exported symbol or change its signature. CI checks it against the base
    branch.
-2. **Private by default.** The values of variables are never recorded. What may
-   hold a value that a client or a resolver chose, such as the text of the
-   document or the message of an error, is recorded only behind an option that
-   is off by default, and a test pins that it is not recorded without it.
+2. **Private by default.** No attribute has the values of variables, not even
+   behind an option. What may hold a value that a client or a resolver chose,
+   such as the text of the document, the message of an error, which may quote a
+   variable, or an alias, is recorded only behind an option that is off by
+   default, and a test pins that it is not recorded without it. The name of the
+   operation is an attribute of its span on purpose.
 3. **Bounded metrics.** The attributes of a metric take their values from the
    schema or from a fixed list. One that a client chooses, such as the name of
    the operation, is opt-in.
