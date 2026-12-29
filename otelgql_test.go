@@ -757,6 +757,39 @@ func TestFieldDepth(t *testing.T) {
 	}
 }
 
+// A limit above one leaves out the levels below it.
+func TestFieldDepth_Levels(t *testing.T) {
+	leaf := func(graphql.ResolveParams) (interface{}, error) { return "leaf", nil }
+	node := func(graphql.ResolveParams) (interface{}, error) { return []struct{}{{}, {}}, nil }
+	third := graphql.NewObject(graphql.ObjectConfig{Name: "Third", Fields: graphql.Fields{"c": {Type: graphql.String, Resolve: leaf}}})
+	second := graphql.NewObject(graphql.ObjectConfig{Name: "Second", Fields: graphql.Fields{"b": {Type: graphql.NewList(third), Resolve: node}}})
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{"a": {Type: graphql.NewList(second), Resolve: node}}})
+	for depth, want := range map[int][]string{
+		1: {"Query.a", "query"},
+		2: {"Query.a", "Second.b", "Second.b", "query"},
+		3: {"Query.a", "Second.b", "Second.b", "Third.c", "Third.c", "Third.c", "Third.c", "query"},
+	} {
+		var calls atomic.Int32
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+			otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldDepth(depth),
+				otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { calls.Add(1); return true })),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result := tel.do("{ a { b { c } } }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
+			t.Fatal(result.Errors)
+		}
+		if got := tel.names(); !slices.Equal(got, want) {
+			t.Errorf("depth %d: spans %q, want %q", depth, got, want)
+		}
+		if got := int(calls.Load()); got != len(want)-1 {
+			t.Errorf("depth %d: the filter was called %d times, want %d", depth, got, len(want)-1)
+		}
+	}
+}
+
 type tenantKey struct{}
 
 func TestOperationAttributes(t *testing.T) {
