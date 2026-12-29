@@ -3,7 +3,7 @@ module github.com/gql-go/otelgql
 go 1.27
 
 require (
-	github.com/gql-go/graphql v0.20.1-0.20261229141030-f11388ea923d
+	github.com/gql-go/graphql v0.20.1-0.20261229191701-60ee6a5707f4
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
