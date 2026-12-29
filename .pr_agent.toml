@@ -23,16 +23,19 @@ correctness, compatibility, privacy or bounded metrics rules below is P1.
   the text of the document or the message of an error, is recorded only
   behind an option that is off by default. Flag a new attribute, event or
   status description that records such a value by default, and one with no
-  test that pins that it is absent without the option.
+  test that pins that it is absent without the option. The name of the
+  operation is recorded as a span attribute on purpose; in the name of a span
+  or in a metric it is opt-in.
 - Bounded metrics: the attributes of a metric take their values from the
   schema or from a fixed list. Flag one that a client chooses, such as the
   name of the operation, unless it is opt-in.
 - Names: names follow the released OpenTelemetry semantic conventions, used
-  through the semconv package, then their draft. The names this module defines
-  are all in names.go: flag one defined elsewhere in production code. A
+  through the semconv package, then their draft. The span, event, metric and
+  attribute names this module defines are all in names.go: flag one defined
+  elsewhere in production code. A
   changed name or default breaks dashboards: it needs a minor release and a
-  line in its notes that says what to change, so flag a description that does
-  not give that line.
+  line in its notes that says what to change. The notes are written from the
+  pull requests, so flag a description that does not give that line.
 - Cost: a request that is not sampled does no work for spans beyond what
   starting them needs, and its fields run no hook. Flag work done only for a
   span before checking that it records, such as copying the document; work
@@ -40,10 +43,11 @@ correctness, compatibility, privacy or bounded metrics rules below is P1.
   Flag a change to what runs for each request whose description gives no
   BenchmarkDo result from before and after.
 - Dependencies: the direct ones are only gql-go/graphql and the OpenTelemetry
-  API, with the SDK for tests; indirect ones are not a finding. Flag a
-  replace directive. A pseudo-version is accepted between releases, but a
+  API, with the SDK for tests; indirect ones are not a finding. A
+  replace directive or a pseudo-version is accepted between releases, but a
   release requires released versions of both.
-- Docs: a change to what is recorded, or an option, updates the README.
+- Docs: a change to what is recorded, to an option, or to the version of
+  gql-go/graphql that is needed updates the README.
 - Tests present: every feature and every fix comes with a test, error paths
   included.
 - Tests and examples: review _test.go files with the same care as production
