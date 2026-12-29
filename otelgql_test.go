@@ -16,11 +16,13 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 const secret = "s3cret"
@@ -758,11 +760,22 @@ func TestConcurrentRequests(t *testing.T) {
 }
 
 func TestGlobalProviders(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	// Not the previous ones: the defaults delegate to those set below for good.
+	defer func() {
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
+		otel.SetMeterProvider(metricnoop.NewMeterProvider())
+	}()
+	otel.SetTracerProvider(tel.tracer)
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))
 	schema := newSchema(t, otelgql.New())
-	result := graphql.Do(graphql.Params{Schema: schema, RequestString: "{ hello users { posts } }"})
+	result := tel.do("{ plain }", func(p *graphql.Params) { p.Schema = schema })
 	if result.HasErrors() || result.Extensions != nil {
 		t.Errorf("errors %v, extensions %v", result.Errors, result.Extensions)
 	}
+	tel.expectNames("query")
+	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
 }
 
 func BenchmarkDo(b *testing.B) {
