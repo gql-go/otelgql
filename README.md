@@ -25,15 +25,14 @@ request in `graphql.Params.Context`, so that the spans join its trace.
 
 | Span | Name | When |
 | --- | --- | --- |
-| Operation | `query`, `mutation` or `subscription`; `GraphQL Operation` when the document is not valid | Each request |
+| Operation | `query`, `mutation` or `subscription`; `GraphQL Operation` when the document is not valid or has no operation to run | Each request |
 | Subscription event | `GraphQL Subscription Event` | Each event; a trace of its own, linked to the span of the subscription's context |
 | Batch | `GraphQL Batch User.posts`, or the name of the loader | Each call of a `BatchResolve` and each fetch of a `Loader` |
 | Field | `User.name` | Only with `WithFieldSpans` |
 
-Without a filter, `WithFieldSpans` selects the fields with a `Resolve`
-function. Those of a type that `ObjectOf` derives from a struct all have one,
-so pass a filter for such a schema until
-[they can be told apart](https://github.com/gql-go/graphql/issues/653).
+Without a filter, `WithFieldSpans` selects the fields to which the application
+gave a `Resolve` function, so those that `ObjectOf` derives from a struct have no
+span.
 
 Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
@@ -44,10 +43,10 @@ or its validation rule.
 `error.type` is one of `syntax`, `validation`, `operation`, `variables`,
 `resolver`, `panic`, `execution`, `context` and `_OTHER`.
 
-Not recorded yet: a request whose operation cannot be chosen, such as one with
-an unknown `operationName`, which needs
-[a hook in `graphql`](https://github.com/gql-go/graphql/issues/652), and the
-start of a subscription, only its events.
+The start of a subscription is not recorded, only its events. A call of
+`graphql.Execute` whose operation cannot be chosen or planned is recorded with a
+duration near zero, since the first hook that it calls is the one that reports
+the failure.
 
 ## Metrics
 

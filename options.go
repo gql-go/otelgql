@@ -78,8 +78,8 @@ func WithDocument(redact func(document string) string) Option {
 }
 
 // WithFieldSpans adds a span for each field that filter reports true for. A
-// nil filter selects the fields with a Resolve function; those with a
-// BatchResolve have the span of their batch. A field below a list has a span
+// nil filter selects the fields to which the application gave a Resolve
+// function; those with a BatchResolve have the span of their batch. A field below a list has a span
 // for each item, so prefer a filter that selects the fields worth it. It is
 // called concurrently, and must not change the ResolveInfo. When it panics, the
 // field has no span.
@@ -114,5 +114,5 @@ func handlePanic(function string) {
 
 func hasResolver(info *graphql.ResolveInfo) bool {
 	field := info.FieldDefinition()
-	return field != nil && field.Resolve != nil
+	return field.HasResolver() && field.BatchResolve == nil
 }

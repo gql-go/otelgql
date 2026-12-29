@@ -39,6 +39,7 @@ type Extension struct {
 
 var (
 	_ graphql.OperationExtension = (*Extension)(nil)
+	_ graphql.RejectionExtension = (*Extension)(nil)
 	_ graphql.BatchExtension     = (*Extension)(nil)
 )
 
@@ -139,12 +140,18 @@ func (e *Extension) ValidationDidStart(ctx context.Context) (context.Context, gr
 	}
 }
 
+// OperationRejected implements graphql.RejectionExtension.
+func (e *Extension) OperationRejected(ctx context.Context, errs []gqlerrors.FormattedError) {
+	e.reject(ctx, errs, gqlerrors.KindOperation)
+}
+
 // reject records a request that fails with errs before its execution. The span
 // of a request starts once its operation is known, so it has none yet.
 func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) {
 	req, ok := ctx.Value(requestKey{e}).(*request)
-	if !ok {
-		return
+	if !ok || req.taken {
+		// Execute runs no Init, and in a resolver the request is another one.
+		req = &request{start: time.Now()}
 	}
 	elapsed := time.Since(req.start)
 	ctx, span := e.tracer.Start(ctx, spanUnknownOperation,

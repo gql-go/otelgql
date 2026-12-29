@@ -385,6 +385,65 @@ func TestErrorEvents(t *testing.T) {
 	}
 }
 
+func TestRejectedOperation(t *testing.T) {
+	query := "query A { plain } query B { plain }"
+	check := func(t *testing.T, tel *telemetry, result *graphql.Result) {
+		t.Helper()
+		if len(result.Errors) != 1 {
+			t.Fatalf("errors %v, want 1", result.Errors)
+		}
+		tel.expectNames("GraphQL Operation")
+		span := tel.span("GraphQL Operation")
+		expectAttrs(t, span, "error.type=operation,graphql.response.error_count=1")
+		if span.Status() != (sdktrace.Status{Code: codes.Error}) || len(span.Events()) != 1 {
+			t.Errorf("status %v, %d events, want an error with 1", span.Status(), len(span.Events()))
+		}
+		// The message of the error quotes the name.
+		if recorded := fmt.Sprint(span.Events(), span.Attributes()); strings.Contains(recorded, secret) {
+			t.Errorf("the operation name was recorded: %s", recorded)
+		}
+		tel.expectPoints("graphql.server.request.duration", "1 error.type=operation")
+	}
+	t.Run("Do", func(t *testing.T) {
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		check(t, tel, tel.do(query, func(p *graphql.Params) { p.OperationName = secret }))
+	})
+	t.Run("no root type", func(t *testing.T) {
+		// The operation is chosen, and cannot be planned.
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		check(t, tel, tel.do("mutation { plain }"))
+	})
+	document, err := parser.Parse(parser.ParseParams{Source: query})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("Execute", func(t *testing.T) {
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		check(t, tel, graphql.Execute(graphql.ExecuteParams{Schema: tel.schema, AST: document, OperationName: secret}))
+	})
+	t.Run("Execute in a resolver", func(t *testing.T) {
+		tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil))
+		outer := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+			"outer": {Type: graphql.String, Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				graphql.Execute(graphql.ExecuteParams{Schema: p.Info.Schema, AST: document, Context: p.Context})
+				return "done", nil
+			}},
+		}})
+		schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: outer, Extensions: []graphql.Extension{
+			otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithDocument(nil)),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tel.do("{ outer }", func(p *graphql.Params) { p.Schema = schema })
+		tel.expectNames("GraphQL Operation", "query")
+		rejected := tel.span("GraphQL Operation")
+		expectChild(t, rejected, tel.span("query"))
+		// Not the document of the request around it.
+		expectAttrs(t, rejected, "error.type=operation,graphql.response.error_count=1")
+	})
+}
+
 func TestValidationRule(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.do("{ missing }")
@@ -454,6 +513,25 @@ func TestFieldSpans(t *testing.T) {
 	if want := (sdktrace.Status{Code: codes.Error, Description: "failed with s3cret"}); fail.Status() != want {
 		t.Errorf("status %v, want %v", fail.Status(), want)
 	}
+}
+
+func TestFieldSpansOfDerivedTypes(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	derived := graphql.ObjectOf[user](graphql.NewTypeRegistry(), graphql.ObjectOfConfig{Name: "Derived"})
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"user": {Type: derived, Resolve: func(graphql.ResolveParams) (interface{}, error) { return user{1}, nil }},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldSpans(nil)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := tel.do("{ user { id } __schema { queryType { name } } }", func(p *graphql.Params) { p.Schema = schema })
+	if result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	tel.expectNames("Query.user", "query")
 }
 
 func TestFieldPaths(t *testing.T) {
