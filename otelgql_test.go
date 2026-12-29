@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -741,10 +742,11 @@ func TestFieldDepth(t *testing.T) {
 		// The items of the list are at its level.
 		2: {"GraphQL DataLoader Batch teams", "Query.hello", "Query.users", "User.id", "User.id", "User.id", "User.team", "User.team", "User.team", "inner fetch", "inner hello", "query"},
 	} {
-		called := 0
+		var calls atomic.Int32
 		tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldDepth(depth),
-			otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { called++; return true }))
+			otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { calls.Add(1); return true }))
 		tel.do(query)
+		called := int(calls.Load())
 		if got := tel.names(); !slices.Equal(got, want) {
 			t.Errorf("depth %d: spans %q, want %q", depth, got, want)
 		}

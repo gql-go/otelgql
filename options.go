@@ -112,8 +112,9 @@ func WithFieldDepth(depth int) Option {
 
 // WithOperationAttributes adds the attributes that attrs returns to the span of
 // each operation, such as the client or the tenant of the request, which it
-// reads from the context. It is called for sampled requests only, concurrently
-// for concurrent requests, and when it panics nothing is added. The metrics do
+// reads from the context. It is called only for the requests whose span is
+// recorded, concurrently for concurrent requests, and when it panics nothing
+// is added. The metrics do
 // not get these attributes.
 func WithOperationAttributes(attrs func(ctx context.Context, operation graphql.OperationInfo) []attribute.KeyValue) Option {
 	return func(c *config) { c.attributes = attrs }
