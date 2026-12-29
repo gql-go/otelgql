@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gql-go/graphql"
 	"github.com/gql-go/graphql/language/parser"
@@ -114,6 +115,26 @@ func (tel *telemetry) points(name string) []string {
 	}
 	slices.Sort(points)
 	return points
+}
+
+// seconds returns the sum of a metric of durations.
+func (tel *telemetry) seconds(name string) float64 {
+	tel.t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := tel.reader.Collect(context.Background(), &data); err != nil {
+		tel.t.Fatal(err)
+	}
+	sum := 0.0
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if d, ok := m.Data.(metricdata.Histogram[float64]); ok && m.Name == name {
+				for _, p := range d.DataPoints {
+					sum += p.Sum
+				}
+			}
+		}
+	}
+	return sum
 }
 
 func (tel *telemetry) expectPoints(name string, want ...string) {
@@ -558,6 +579,30 @@ func TestDroppedFieldSpan(t *testing.T) {
 		t.Errorf("Error called %d times, want %d as without the extension", got, want)
 	}
 	tel.expectNames("query")
+}
+
+// slowEnd is a span processor that takes long to export a span.
+type slowEnd struct {
+	sdktrace.SpanProcessor
+	delay time.Duration
+}
+
+func (p slowEnd) OnEnd(sdktrace.ReadOnlySpan) { time.Sleep(p.delay) }
+
+func TestDurationWithoutExport(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	for query, name := range map[string]string{
+		"{ plain }":            "graphql.server.request.duration",
+		"{ missing }":          "graphql.server.request.duration",
+		"{ users { broken } }": "graphql.batch.duration",
+	} {
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		tel.tracer.RegisterSpanProcessor(slowEnd{tracetest.NewSpanRecorder(), delay})
+		tel.do(query)
+		if seconds := tel.seconds(name); len(tel.points(name)) != 1 || seconds >= delay.Seconds() {
+			t.Errorf("%s: %s is %vs, want less than the %v of the export", query, name, seconds, delay)
+		}
+	}
 }
 
 // second is an extension with a name of its own.
