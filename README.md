@@ -27,17 +27,25 @@ request in `graphql.Params.Context`, so that the spans join its trace.
 | --- | --- | --- |
 | Operation | `query`, `mutation` or `subscription`; `GraphQL Operation` when the document is not valid or has no operation to run | Each request |
 | Subscription event | `GraphQL Subscription Event` | Each event; a trace of its own, linked to the span of the subscription's context |
-| Batch | `GraphQL Batch User.posts`, or the name of the loader | Each call of a `BatchResolve` and each fetch of a `Loader` |
+| Batch | `GraphQL Batch User.posts` | Each call of a `BatchResolve` |
+| Loader | `GraphQL DataLoader Batch`, followed by the name of the loader | Each fetch of a `Loader` |
 | Field | `User.name` | Only with `WithFieldSpans` |
 
 Without a filter, `WithFieldSpans` selects the fields to which the application
 gave a `Resolve` function, so those that `ObjectOf` derives from a struct have no
 span.
 
+The span of an operation has the kind `INTERNAL`, so that the span of the HTTP
+server around it stays the only `SERVER` one of the request. Pass
+`WithSpanKind(trace.SpanKindServer)` when nothing else records the request. Each
+span tells what it is in `graphql.processing.type`: `request`,
+`subscription_event`, `resolve`, `batch_resolve` or `dataloader_batch`.
+
 Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
 
-A span with errors has the status `Error`, the `error.type` attribute, and an
+A span with errors has the status `Error`, the `error.type` attribute, the
+number of errors in `graphql.error.count`, and an
 event for each of the first 10 errors with its type, and the name of its field
 or its validation rule.
 `error.type` is one of `syntax`, `validation`, `operation`, `variables`,
@@ -66,6 +74,7 @@ new series.
 
 | Option | Effect |
 | --- | --- |
+| `WithSpanKind` | Sets the kind of the span of an operation |
 | `WithOperationNameInSpanName` | Names spans as `query GetUser` |
 | `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations |
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
@@ -73,7 +82,7 @@ new series.
 | `WithErrorMessages` | Records the messages of errors |
 | `WithFieldPaths` | Records the path of a field in the result, such as `users[0].name`, in its span and in the events of its errors |
 
-Clients choose operation names, so the first two are for applications that
+Clients choose operation names, so the two options about them are for applications that
 know their operations, such as those with persisted queries. Documents, error
 messages and paths, whose aliases the client chooses, may hold what a client
 sent, so they are recorded only when asked for. No attribute has the values of

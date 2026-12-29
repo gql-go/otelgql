@@ -38,4 +38,5 @@ func ExampleNew() {
 	// query
 	// graphql.operation.type = query
 	// graphql.operation.name = Greet
+	// graphql.processing.type = request
 }

@@ -270,11 +270,38 @@ func TestOperation(t *testing.T) {
 	span := tel.span("query")
 	expectChild(t, span, tel.span("POST /graphql"))
 	expectChild(t, tel.span("inner hello"), span)
-	expectAttrs(t, span, "graphql.operation.name=Get,graphql.operation.type=query")
-	if span.SpanKind() != trace.SpanKindServer || span.Status().Code != codes.Unset {
+	expectAttrs(t, span, "graphql.operation.name=Get,graphql.operation.type=query,graphql.processing.type=request")
+	if span.SpanKind() != trace.SpanKindInternal || span.Status().Code != codes.Unset {
 		t.Errorf("kind %v, status %v", span.SpanKind(), span.Status())
 	}
 	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+}
+
+func TestSpanKind(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithSpanKind(trace.SpanKindServer))
+	tel.do("{ plain }")
+	tel.do("{ missing }")
+	for range graphql.Subscribe(graphql.Params{Schema: tel.schema, RequestString: "subscription { tick }"}) {
+	}
+	want := map[string]trace.SpanKind{
+		"query":                      trace.SpanKindServer,
+		"GraphQL Operation":          trace.SpanKindServer,
+		"GraphQL Subscription Event": trace.SpanKindInternal,
+	}
+	for _, span := range tel.spans.Ended() {
+		if span.SpanKind() != want[span.Name()] {
+			t.Errorf("%s: kind %v, want %v", span.Name(), span.SpanKind(), want[span.Name()])
+		}
+	}
+	if len(tel.spans.Ended()) != 4 {
+		t.Errorf("spans %v", tel.names())
+	}
+
+	tel = newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ missing }")
+	if kind := tel.span("GraphQL Operation").SpanKind(); kind != trace.SpanKindInternal {
+		t.Errorf("kind %v by default", kind)
+	}
 }
 
 func TestOperationName(t *testing.T) {
@@ -296,23 +323,23 @@ func TestErrors(t *testing.T) {
 		point     string
 	}{
 		"syntax": {query: `{ hello(in: "` + secret + `" }`, span: "GraphQL Operation",
-			attrs: "error.type=syntax,graphql.response.error_count=1", point: "error.type=syntax"},
+			attrs: "error.type=syntax,graphql.error.count=1,graphql.processing.type=request", point: "error.type=syntax"},
 		"validation": {query: `{ hello(in: "` + secret + `") }`, span: "GraphQL Operation",
-			attrs: "error.type=validation,graphql.response.error_count=1", point: "error.type=validation"},
+			attrs: "error.type=validation,graphql.error.count=1,graphql.processing.type=request", point: "error.type=validation"},
 		"variables": {query: "query($in: Int) { hello(in: $in) }", variables: map[string]interface{}{"in": secret}, span: "query",
-			attrs: "error.type=variables,graphql.operation.type=query,graphql.response.error_count=1",
+			attrs: "error.type=variables,graphql.error.count=1,graphql.operation.type=query,graphql.processing.type=request",
 			point: "error.type=variables,graphql.operation.type=query"},
 		"resolver": {query: "{ plain fail }", span: "query",
-			attrs: "error.type=resolver,graphql.operation.type=query,graphql.response.error_count=1",
+			attrs: "error.type=resolver,graphql.error.count=1,graphql.operation.type=query,graphql.processing.type=request",
 			point: "error.type=resolver,graphql.operation.type=query"},
 		"panic": {query: "{ fail panics }", span: "query",
-			attrs: "error.type=panic,graphql.operation.type=query,graphql.response.error_count=2",
+			attrs: "error.type=panic,graphql.error.count=2,graphql.operation.type=query,graphql.processing.type=request",
 			point: "error.type=panic,graphql.operation.type=query"},
 		"execution": {query: "{ required }", span: "query",
-			attrs: "error.type=execution,graphql.operation.type=query,graphql.response.error_count=1",
+			attrs: "error.type=execution,graphql.error.count=1,graphql.operation.type=query,graphql.processing.type=request",
 			point: "error.type=execution,graphql.operation.type=query"},
 		"context": {query: "{ plain }", cancelled: true, span: "query",
-			attrs: "error.type=context,graphql.operation.type=query,graphql.response.error_count=1",
+			attrs: "error.type=context,graphql.error.count=1,graphql.operation.type=query,graphql.processing.type=request",
 			point: "error.type=context,graphql.operation.type=query"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -380,7 +407,7 @@ func TestErrorEvents(t *testing.T) {
 	if events := tel.span("query").Events(); len(events) != 10 {
 		t.Errorf("%d events for 40 errors, want 10", len(events))
 	}
-	if got := attrs(tel.span("query")); !strings.Contains(got, "error_count=40") {
+	if got := attrs(tel.span("query")); !strings.Contains(got, "graphql.error.count=40") {
 		t.Errorf("attributes %s", got)
 	}
 }
@@ -394,7 +421,7 @@ func TestRejectedOperation(t *testing.T) {
 		}
 		tel.expectNames("GraphQL Operation")
 		span := tel.span("GraphQL Operation")
-		expectAttrs(t, span, "error.type=operation,graphql.response.error_count=1")
+		expectAttrs(t, span, "error.type=operation,graphql.error.count=1,graphql.processing.type=request")
 		if span.Status() != (sdktrace.Status{Code: codes.Error}) || len(span.Events()) != 1 {
 			t.Errorf("status %v, %d events, want an error with 1", span.Status(), len(span.Events()))
 		}
@@ -440,7 +467,7 @@ func TestRejectedOperation(t *testing.T) {
 		rejected := tel.span("GraphQL Operation")
 		expectChild(t, rejected, tel.span("query"))
 		// Not the document of the request around it.
-		expectAttrs(t, rejected, "error.type=operation,graphql.response.error_count=1")
+		expectAttrs(t, rejected, "error.type=operation,graphql.error.count=1,graphql.processing.type=request")
 	})
 }
 
@@ -457,7 +484,7 @@ func TestDocument(t *testing.T) {
 	query := `{ hello }`
 	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil))
 	tel.do(query)
-	expectAttrs(t, tel.span("query"), "graphql.document={ hello },graphql.operation.type=query")
+	expectAttrs(t, tel.span("query"), "graphql.document={ hello },graphql.operation.type=query,graphql.processing.type=request")
 
 	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(document string) string {
 		return strings.ReplaceAll(document, secret, "?")
@@ -469,20 +496,20 @@ func TestDocument(t *testing.T) {
 
 	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(string) string { return "" }))
 	tel.do(query)
-	expectAttrs(t, tel.span("query"), "graphql.operation.type=query")
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query,graphql.processing.type=request")
 }
 
 func TestBatches(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.do("{ users { posts team } }")
-	tel.expectNames("GraphQL Batch User.posts", "GraphQL Batch teams", "inner fetch", "inner posts", "query")
-	posts, teams := tel.span("GraphQL Batch User.posts"), tel.span("GraphQL Batch teams")
+	tel.expectNames("GraphQL Batch User.posts", "GraphQL DataLoader Batch teams", "inner fetch", "inner posts", "query")
+	posts, teams := tel.span("GraphQL Batch User.posts"), tel.span("GraphQL DataLoader Batch teams")
 	expectChild(t, posts, tel.span("query"))
 	expectChild(t, teams, tel.span("query"))
 	expectChild(t, tel.span("inner posts"), posts)
 	expectChild(t, tel.span("inner fetch"), teams)
-	expectAttrs(t, posts, "graphql.batch.kind=field,graphql.batch.name=User.posts,graphql.batch.size=3")
-	expectAttrs(t, teams, "error.type=resolver,graphql.batch.failed_count=1,graphql.batch.kind=loader,graphql.batch.name=teams,graphql.batch.size=3")
+	expectAttrs(t, posts, "graphql.batch.size=3,graphql.field.schema_coordinate=User.posts,graphql.processing.type=batch_resolve")
+	expectAttrs(t, teams, "error.type=resolver,graphql.batch.failed_count=1,graphql.dataloader.batch.size=3,graphql.dataloader.name=teams,graphql.processing.type=dataloader_batch")
 	if status := teams.Status(); status != (sdktrace.Status{Code: codes.Error}) {
 		t.Errorf("status %v", status)
 	}
@@ -498,7 +525,7 @@ func TestBatchPanic(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.do("{ users { broken } }")
 	expectAttrs(t, tel.span("GraphQL Batch User.broken"),
-		"error.type=panic,graphql.batch.failed_count=3,graphql.batch.kind=field,graphql.batch.name=User.broken,graphql.batch.size=3")
+		"error.type=panic,graphql.batch.failed_count=3,graphql.batch.size=3,graphql.field.schema_coordinate=User.broken,graphql.processing.type=batch_resolve")
 }
 
 func TestFieldSpans(t *testing.T) {
@@ -509,7 +536,7 @@ func TestFieldSpans(t *testing.T) {
 	expectChild(t, tel.span("inner hello"), tel.span("Query.hello"))
 	expectChild(t, tel.span("GraphQL Batch User.posts"), tel.span("Query.users"))
 	fail := tel.span("Query.fail")
-	expectAttrs(t, fail, "error.type=resolver,graphql.field.name=fail,graphql.field.parent_type=Query,graphql.field.schema_coordinate=Query.fail")
+	expectAttrs(t, fail, "error.type=resolver,graphql.field.name=fail,graphql.field.parent_type=Query,graphql.field.schema_coordinate=Query.fail,graphql.processing.type=resolve")
 	if want := (sdktrace.Status{Code: codes.Error, Description: "failed with s3cret"}); fail.Status() != want {
 		t.Errorf("status %v, want %v", fail.Status(), want)
 	}
@@ -570,7 +597,7 @@ func TestPanicInOptions(t *testing.T) {
 	}
 	tel.do("{ missing }")
 	tel.expectNames("GraphQL Operation", "query")
-	expectAttrs(t, tel.span("query"), "graphql.operation.type=query")
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query,graphql.processing.type=request")
 	document := "otelgql: the function of WithDocument panicked with a string"
 	if want := []string{document, "otelgql: the function of WithFieldSpans panicked with a string", document}; !slices.Equal(reported, want) {
 		t.Errorf("reported %q, want %q", reported, want)
@@ -815,7 +842,7 @@ func TestSubscriptionEvents(t *testing.T) {
 		if span.Parent().IsValid() || len(span.Links()) != 1 || span.Links()[0].SpanContext.SpanID() != socket.SpanContext().SpanID() {
 			t.Errorf("parent %v, links %v", span.Parent(), span.Links())
 		}
-		expectAttrs(t, span, "graphql.operation.name=Ticks,graphql.operation.type=subscription")
+		expectAttrs(t, span, "graphql.operation.name=Ticks,graphql.operation.type=subscription,graphql.processing.type=subscription_event")
 	}
 	tel.expectPoints("graphql.server.request.duration")
 	tel.expectPoints("graphql.server.subscription.event.duration", "2 graphql.operation.type=subscription")

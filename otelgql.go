@@ -54,6 +54,9 @@ func New(opts ...Option) *Extension {
 	if e.config.tracerProvider == nil {
 		e.config.tracerProvider = otel.GetTracerProvider()
 	}
+	if e.config.spanKind == trace.SpanKindUnspecified {
+		e.config.spanKind = trace.SpanKindInternal
+	}
 	if e.config.meterProvider == nil {
 		e.config.meterProvider = otel.GetMeterProvider()
 	}
@@ -155,7 +158,7 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 	}
 	elapsed := time.Since(req.start)
 	ctx, span := e.tracer.Start(ctx, spanUnknownOperation,
-		trace.WithSpanKind(trace.SpanKindServer), trace.WithTimestamp(req.start))
+		trace.WithSpanKind(e.config.spanKind), trace.WithTimestamp(req.start), trace.WithAttributes(processingRequest))
 	if span.IsRecording() {
 		e.recordDocument(span, req.document)
 		e.recordErrors(span, errs, unknown)
@@ -178,8 +181,9 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	var (
 		start    time.Time
 		document string
-		kind     = trace.SpanKindServer
+		kind     = e.config.spanKind
 		name     = info.Type
+		process  = processingRequest
 		duration = e.requestDuration
 		typeAttr = semconv.GraphQLOperationTypeKey.String(info.Type)
 		attrs    = []attribute.KeyValue{typeAttr}
@@ -195,7 +199,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 			// The context is that of the subscription, which may last for
 			// days: each event has a trace of its own, linked to it. So has
 			// one that a transport runs with Execute.
-			kind, name, duration = trace.SpanKindInternal, spanSubscriptionEvent, e.eventDuration
+			kind, name, duration, process = trace.SpanKindInternal, spanSubscriptionEvent, e.eventDuration, processingEvent
 			options = append(options, trace.WithNewRoot())
 			if parent := trace.SpanContextFromContext(ctx); parent.IsValid() {
 				options = append(options, trace.WithLinks(trace.Link{SpanContext: parent}))
@@ -212,7 +216,8 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 			metricAttrs = attrs
 		}
 	}
-	options = append(options, trace.WithSpanKind(kind), trace.WithTimestamp(start), trace.WithAttributes(attrs...))
+	options = append(options, trace.WithSpanKind(kind), trace.WithTimestamp(start),
+		trace.WithAttributes(attrs...), trace.WithAttributes(process))
 
 	ctx, span := e.tracer.Start(ctx, name, options...)
 	recording := span.IsRecording()
@@ -260,6 +265,7 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 	}
 	coordinate := parent + "." + info.FieldName
 	attrs := []attribute.KeyValue{
+		processingResolve,
 		keyFieldName.String(info.FieldName),
 		keyFieldParentType.String(parent),
 		keyFieldCoordinate.String(coordinate),
@@ -286,15 +292,24 @@ func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (
 	if info.Kind == graphql.BatchLoader {
 		kind = "loader"
 	}
+	// The metrics name both kinds alike, and the spans of loaders as the draft
+	// of the conventions does.
 	attrs := []attribute.KeyValue{keyBatchKind.String(kind)}
-	name := spanBatch
+	name, nameKey := spanBatch, keyFieldCoordinate
+	spanAttrs := make([]attribute.KeyValue, 2, 3)
+	if info.Kind == graphql.BatchLoader {
+		name, nameKey = spanLoaderBatch, keyLoaderName
+		spanAttrs[0], spanAttrs[1] = processingLoader, keyLoaderBatchSize.Int(info.Size)
+	} else {
+		spanAttrs[0], spanAttrs[1] = processingBatch, keyBatchSize.Int(info.Size)
+	}
 	if info.Name != "" {
 		attrs = append(attrs, keyBatchName.String(info.Name))
 		name += " " + info.Name
+		spanAttrs = append(spanAttrs, nameKey.String(info.Name))
 	}
 	start := time.Now()
-	ctx, span := e.tracer.Start(ctx, name, trace.WithTimestamp(start),
-		trace.WithAttributes(attrs...), trace.WithAttributes(keyBatchSize.Int(info.Size)))
+	ctx, span := e.tracer.Start(ctx, name, trace.WithTimestamp(start), trace.WithAttributes(spanAttrs...))
 	withSpan := func(ctx context.Context) context.Context { return trace.ContextWithSpan(ctx, span) }
 
 	return withSpan, func(failed int, err error) {
