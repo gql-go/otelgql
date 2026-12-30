@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -536,9 +537,15 @@ func TestOperationName(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithOperationNameInSpanName(), otelgql.WithOperationNameInMetrics())
 	tel.do("query Get { plain }")
 	tel.do("{ plain }")
-	tel.expectNames("query", "query Get")
+	tel.do("query Fail { fail }")
+	tel.do("{ fail }")
+	tel.expectNames("query", "query", "query Fail", "query Get")
 	tel.expectPoints("graphql.server.request.duration",
+		"1 error.type=resolver,graphql.operation.name=Fail,graphql.operation.type=query",
+		"1 error.type=resolver,graphql.operation.type=query",
 		"1 graphql.operation.name=Get,graphql.operation.type=query", "1 graphql.operation.type=query")
+	tel.expectPoints("graphql.server.response.error_count",
+		"1 sum=1 graphql.operation.name=Fail,graphql.operation.type=query", "1 sum=1 graphql.operation.type=query")
 }
 
 func TestErrors(t *testing.T) {
@@ -747,6 +754,91 @@ func TestBatches(t *testing.T) {
 	tel.expectPoints("graphql.batch.size",
 		"1 sum=3 graphql.batch.kind=field,graphql.batch.name=User.posts",
 		"1 sum=3 graphql.batch.kind=loader,graphql.batch.name=teams")
+}
+
+// What is recorded for a batch is kept by its name. Names beyond those that an
+// application has, such as one made for each request, are recorded all the same.
+func TestBatchNames(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader), sdkmetric.WithCardinalityLimit(10000))))
+	const names = 1200
+	var wg sync.WaitGroup
+	for i := range names {
+		wg.Go(func() {
+			for _, kind := range []graphql.BatchKind{graphql.BatchField, graphql.BatchLoader} {
+				for range 2 {
+					_, finish := ext.BatchDidStart(context.Background(), graphql.BatchInfo{Kind: kind, Name: fmt.Sprint("n", i), Size: 3})
+					finish(0, nil)
+				}
+				_, finish := ext.BatchDidStart(context.Background(), graphql.BatchInfo{Kind: kind, Name: fmt.Sprint("n", i), Size: 3})
+				finish(3, errors.New("failed"))
+			}
+		})
+	}
+	wg.Wait()
+	points := tel.points("graphql.batch.size")
+	if len(points) != 2*names {
+		t.Fatalf("%d series, want %d", len(points), 2*names)
+	}
+	// Each name has its calls and its failure, kept or not.
+	durations := tel.points("graphql.batch.duration")
+	recorded := map[string]bool{}
+	for _, point := range slices.Concat(points, durations) {
+		recorded[point] = true
+	}
+	for _, kind := range []string{"field", "loader"} {
+		for i := range names {
+			attrs := fmt.Sprint("graphql.batch.kind=", kind, ",graphql.batch.name=n", i)
+			for _, want := range []string{"3 sum=9 " + attrs, "2 " + attrs, "1 error.type=resolver," + attrs} {
+				if !recorded[want] {
+					t.Fatalf("no point %q", want)
+				}
+			}
+		}
+	}
+	if len(durations) != 4*names {
+		t.Errorf("%d series of durations, want %d", len(durations), 4*names)
+	}
+	if spans := len(tel.spans.Ended()); spans != 6*names {
+		t.Errorf("%d spans, want %d", spans, 6*names)
+	}
+}
+
+// seenBySampler is a sampler that samples everything and keeps the attributes
+// each span starts with.
+type seenBySampler struct {
+	mu    sync.Mutex
+	attrs map[string]string
+}
+
+func (s *seenBySampler) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attrs[p.Name] = encode(attribute.NewSet(p.Attributes...))
+	return sdktrace.AlwaysSample().ShouldSample(p)
+}
+
+func (*seenBySampler) Description() string { return "seenBySampler" }
+
+// A sampler sees the attributes of the span of an operation, and only the name
+// of that of a batch, whose attributes are set once it is recorded.
+func TestSamplerAttributes(t *testing.T) {
+	sampler := &seenBySampler{attrs: map[string]string{}}
+	tel := newTelemetry(t, sampler)
+	tel.do("query Get { users { posts team } }")
+	want := map[string]string{
+		"query":                          "graphql.operation.name=Get,graphql.operation.type=query,graphql.processing.type=request",
+		"GraphQL Batch User.posts":       "",
+		"GraphQL DataLoader Batch teams": "",
+		"inner posts":                    "",
+		"inner fetch":                    "",
+	}
+	if !maps.Equal(sampler.attrs, want) {
+		t.Errorf("the sampler saw %q, want %q", sampler.attrs, want)
+	}
+	expectAttrs(t, tel.span("GraphQL Batch User.posts"), "graphql.batch.size=3,graphql.field.schema_coordinate=User.posts,graphql.processing.type=batch_resolve")
 }
 
 func TestBatchPanic(t *testing.T) {

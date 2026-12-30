@@ -17,7 +17,7 @@ const maxErrorEvents = 10
 
 // kinds holds the error.type of each kind. In a result with errors of several
 // kinds, the first one here names it.
-var kinds = []struct {
+var kinds = [...]struct {
 	kind gqlerrors.Kind
 	name string
 }{
@@ -51,11 +51,16 @@ func typeOf(rank int) attribute.KeyValue {
 // resultErrorType returns the error.type of a result with errs, which does
 // not depend on their order. unknown is the kind of the errors without one.
 func resultErrorType(errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) attribute.KeyValue {
+	return typeOf(resultErrorRank(errs, unknown))
+}
+
+// resultErrorRank is the rank in kinds of the error.type of resultErrorType.
+func resultErrorRank(errs []gqlerrors.FormattedError, unknown gqlerrors.Kind) int {
 	rank := len(kinds)
 	for i := range errs {
 		rank = min(rank, rankOf(kindOf(&errs[i], unknown)))
 	}
-	return typeOf(rank)
+	return rank
 }
 
 func kindOf(err *gqlerrors.FormattedError, unknown gqlerrors.Kind) gqlerrors.Kind {
@@ -69,11 +74,16 @@ func kindOf(err *gqlerrors.FormattedError, unknown gqlerrors.Kind) gqlerrors.Kin
 // an error that a resolver returned, unless the library gave it a kind. It
 // calls no method of err, which is the application's and may panic.
 func resolverErrorType(err error) attribute.KeyValue {
+	return typeOf(resolverErrorRank(err))
+}
+
+// resolverErrorRank is the rank in kinds of the error.type of resolverErrorType.
+func resolverErrorRank(err error) int {
 	kind := gqlerrors.KindResolver
 	if formatted, ok := err.(gqlerrors.FormattedError); ok {
 		kind = kindOf(&formatted, kind)
 	}
-	return typeOf(rankOf(kind))
+	return rankOf(kind)
 }
 
 // recordErrors marks the span of an operation as failed with errs, and adds an
