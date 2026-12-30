@@ -281,7 +281,7 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 		trace.WithSpanKind(e.config.spanKind), trace.WithTimestamp(req.start), trace.WithAttributes(processingRequest))
 	if span.IsRecording() {
 		// The operation is known unless looking for it is what failed.
-		e.recordDocument(span, req.document, req.operation, unknown == gqlerrors.KindValidation)
+		e.recordDocument(span, req.document, req.operation, unknown == gqlerrors.KindValidation, unknown)
 		e.recordErrors(span, errs, unknown)
 	}
 	e.recordPhases(ctx, req, false, unknown)
@@ -290,9 +290,10 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 	e.errorCount.Record(ctx, int64(len(errs)))
 }
 
-// recordDocument records what the options ask of the text of a request, for
-// the operation named operation when known is set.
-func (e *Extension) recordDocument(span trace.Span, text, operation string, known bool) {
+// recordDocument records what the options ask of the text of a request, which
+// parsed unless failed is the kind of a syntax error, and for the operation
+// named operation when known is set.
+func (e *Extension) recordDocument(span trace.Span, text, operation string, known bool, failed gqlerrors.Kind) {
 	if text == "" {
 		return
 	}
@@ -307,7 +308,9 @@ func (e *Extension) recordDocument(span trace.Span, text, operation string, know
 	}
 	redacts := e.config.document && e.config.redact == nil
 	signs := e.config.signature && known
-	if !redacts && !signs {
+	// What the parser of the request refused is not parsed again, with other
+	// limits.
+	if failed == gqlerrors.KindSyntax || !redacts && !signs {
 		return
 	}
 	// Parsed again, with the default limits: the hooks give the operation and
@@ -385,7 +388,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
 			document = string(loc.Source.Body)
 		}
-		e.recordDocument(span, document, info.Name, true)
+		e.recordDocument(span, document, info.Name, true, gqlerrors.KindUnknown)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration, measured: measured}
 	if req != nil {

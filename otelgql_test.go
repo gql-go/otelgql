@@ -767,8 +767,11 @@ func TestDocumentOfFailures(t *testing.T) {
 	all := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature()}
 	for name, test := range map[string]struct {
 		query, operation    string
+		maxDepth            int
 		document, signature string
 	}{
+		// Refused by a limit of the server, which the default ones would accept.
+		"limit": {query: `{ users { team } }`, maxDepth: 1},
 		// It does not parse, so there is nothing to redact.
 		"syntax": {query: `{ hello(in: "` + secret + `" }`},
 		"validation": {query: `query Q { missing(x: "` + secret + `") }`, operation: "Q",
@@ -777,13 +780,16 @@ func TestDocumentOfFailures(t *testing.T) {
 		"operation": {query: `query Q { hello(in: 3) }`, operation: secret, document: "query Q {\n  hello(in: 0)\n}"},
 	} {
 		tel := newTelemetry(t, sdktrace.AlwaysSample(), all...)
-		tel.do(test.query, func(p *graphql.Params) { p.OperationName = test.operation })
+		tel.do(test.query, func(p *graphql.Params) {
+			p.OperationName = test.operation
+			p.ParseOptions.MaxDepth = test.maxDepth
+		})
 		span := tel.span("GraphQL Operation")
-		if got, _ := attr(span, "graphql.document"); got != test.document {
-			t.Errorf("%s: document %q, want %q", name, got, test.document)
+		if got, ok := attr(span, "graphql.document"); got != test.document || ok != (test.document != "") {
+			t.Errorf("%s: document %q, present %v, want %q", name, got, ok, test.document)
 		}
-		if got, _ := attr(span, "graphql.operation.signature"); got != test.signature {
-			t.Errorf("%s: signature %q, want %q", name, got, test.signature)
+		if got, ok := attr(span, "graphql.operation.signature"); got != test.signature || ok != (test.signature != "") {
+			t.Errorf("%s: signature %q, present %v, want %q", name, got, ok, test.signature)
 		}
 		sum := sha256.Sum256([]byte(test.query))
 		if got, _ := attr(span, "graphql.document.hash"); got != "sha256:"+hex.EncodeToString(sum[:]) {
