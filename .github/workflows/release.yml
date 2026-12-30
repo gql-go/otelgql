@@ -47,8 +47,11 @@ jobs:
             *) fail "Run the release from master, or from release-X.Y for a patch of version X.Y." ;;
           esac
           git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null && fail "Tag $VERSION already exists."
-          # The first release has no tag to compare with.
+          # Only the first release, from master, has no tag to compare with.
           latest=$(git tag -l "$pattern" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          if [ -z "$latest" ] && [ "$GITHUB_REF" != refs/heads/master ]; then
+            fail "No release of this line to patch: no tag matches $pattern."
+          fi
           if [ -n "$latest" ]; then
             [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | tail -1)" = "$VERSION" ] ||
               fail "$VERSION is not greater than the latest tag $latest."
