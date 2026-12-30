@@ -142,8 +142,8 @@ type operation struct {
 	// active holds the attributes of the request counted in requestActive, or
 	// is nil for what is not counted.
 	active metric.MeasurementOption
-	// executing is when the execution started, with WithPhases.
-	executing time.Time
+	// staged tells that the duration of the execution is recorded, as a stage.
+	staged bool
 }
 
 // Name implements graphql.Extension.
@@ -345,7 +345,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	if process == processingRequest {
 		op.active = e.activeOptions[info.Type]
 		if e.config.phases {
-			op.executing = time.Now()
+			op.staged = true
 		}
 	}
 	return context.WithValue(ctx, operationKey{e}, op), graphql.OperationHooks{SkipFields: !recording || e.config.fields == nil}
@@ -360,6 +360,11 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 	// Counted here, where the function that counts it out is returned.
 	if op.active != nil {
 		e.requestActive.Add(ctx, 1, op.active)
+	}
+	// From here, so that the start hooks of other extensions are not part of it.
+	var executing time.Time
+	if op.staged {
+		executing = time.Now()
 	}
 	return ctx, func(result *graphql.Result) {
 		// Before the span ends, which may export it.
@@ -379,12 +384,12 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 		if op.active != nil {
 			e.requestActive.Add(ctx, -1, op.active)
 		}
-		if !op.executing.IsZero() {
+		if op.staged {
 			stage := []attribute.KeyValue{processingExecute}
 			if failed {
 				stage = append(stage, resultErrorType(result.Errors, gqlerrors.KindUnknown))
 			}
-			e.processingDuration.Record(ctx, now.Sub(op.executing).Seconds(), metric.WithAttributes(stage...))
+			e.processingDuration.Record(ctx, now.Sub(executing).Seconds(), metric.WithAttributes(stage...))
 		}
 	}
 }

@@ -94,7 +94,7 @@ new series.
 | --- | --- |
 | `WithSpanKind` | Sets the kind of the span of an operation |
 | `WithOperationNameInSpanName` | Names spans as `query GetUser` |
-| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations, but `graphql.server.request.active` |
+| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the durations of requests and of subscription events and to the error count; the active requests and the stages never have it |
 | `WithPhases` | Records the parsing and the validation as spans, and the duration of each stage |
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
 | `WithFieldDepth` | Limits those spans to the first levels of the result |

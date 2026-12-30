@@ -318,8 +318,13 @@ func TestActiveRequests(t *testing.T) {
 	}
 	tel.do("{ count }", func(p *graphql.Params) { p.Schema = schema })
 	tel.do("{ missing }", func(p *graphql.Params) { p.Schema = schema })
-	if got := <-during; got != 1 {
-		t.Errorf("%d active during the request, want 1", got)
+	select {
+	case got := <-during:
+		if got != 1 {
+			t.Errorf("%d active during the request, want 1", got)
+		}
+	default:
+		t.Fatal("the resolver did not run")
 	}
 	if got := tel.sum("graphql.server.request.active"); got != 0 {
 		t.Errorf("%d active after the requests, want 0", got)
@@ -362,6 +367,7 @@ func TestPhases_ContextOfATakenRequest(t *testing.T) {
 		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
 	ctx := ext.Init(context.Background(), &graphql.Params{})
 	ctx, _ = ext.OperationDidStart(ctx, graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}})
+	ctx, finish := ext.ExecutionDidStart(ctx)
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -372,7 +378,10 @@ func TestPhases_ContextOfATakenRequest(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	tel.expectPoints("graphql.server.processing.duration")
+	finish(&graphql.Result{})
+	// Only the execution of the request that took it.
+	tel.expectPoints("graphql.server.processing.duration", "1 graphql.processing.type=execute")
+	tel.expectNames("query")
 }
 
 func TestPhases(t *testing.T) {
@@ -436,9 +445,13 @@ func TestPhasesOffAndUnsampled(t *testing.T) {
 	tel.expectNames("query")
 	tel.expectPoints("graphql.server.processing.duration")
 
-	tel = newTelemetry(t, sdktrace.NeverSample(), otelgql.WithPhases())
+	started := &startedSpans{}
+	tel = newTelemetry(t, started, otelgql.WithPhases())
 	tel.do("{ plain }")
 	tel.expectNames()
+	if want := []string{"query"}; !slices.Equal(started.names, want) {
+		t.Errorf("spans started %q, want %q", started.names, want)
+	}
 	tel.expectPoints("graphql.server.processing.duration",
 		"1 graphql.processing.type=execute", "1 graphql.processing.type=parse", "1 graphql.processing.type=validate")
 }
@@ -812,6 +825,17 @@ func TestPanicInError(t *testing.T) {
 		}
 	}
 }
+
+// startedSpans is a sampler that samples nothing and keeps the names of the
+// spans it is asked about, which are those that are started.
+type startedSpans struct{ names []string }
+
+func (s *startedSpans) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.names = append(s.names, p.Name)
+	return sdktrace.NeverSample().ShouldSample(p)
+}
+
+func (*startedSpans) Description() string { return "startedSpans" }
 
 // dropFields is a sampler that drops the spans of fields.
 type dropFields struct{ sdktrace.Sampler }
