@@ -2,6 +2,8 @@ package otelgql_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -87,7 +89,7 @@ func recorder() (*sdktrace.TracerProvider, *tracetest.InMemoryExporter) {
 func attributeOf(span tracetest.SpanStub, key string) string {
 	for _, attr := range span.Attributes {
 		if string(attr.Key) == key {
-			return attr.Value.AsString()
+			return attr.Value.String()
 		}
 	}
 	return ""
@@ -131,6 +133,26 @@ func ExampleWithDocument_function() {
 	fmt.Println(attributeOf(operation, "graphql.document"))
 	// Output:
 	// 19 bytes
+}
+
+// The hash of the text of a request as sent, which is the one that persisted
+// queries use.
+func ExampleWithDocumentHash() {
+	provider, exporter := recorder()
+	schema := booksSchema(otelgql.New(otelgql.WithTracerProvider(provider),
+		otelgql.WithDocumentHash(),
+	))
+
+	const request = `{ books { title } }`
+	graphql.Do(graphql.Params{Schema: schema, RequestString: request})
+
+	operation := exporter.GetSpans()[0]
+	sum := sha256.Sum256([]byte(request))
+	fmt.Println(attributeOf(operation, "graphql.document.hash"))
+	fmt.Println(attributeOf(operation, "graphql.document.hash") == "sha256:"+hex.EncodeToString(sum[:]))
+	// Output:
+	// sha256:39047b30209bfc1671f9c980c85fed564c383f8cad503dbd1aa2fa350cb9e778
+	// true
 }
 
 // Two requests of one operation, with other values, aliases and layout, have
@@ -231,13 +253,16 @@ func ExampleWithPhases() {
 
 	graphql.Do(graphql.Params{Schema: schema, RequestString: `{ books { title } }`})
 
-	for _, span := range exporter.GetSpans() {
-		fmt.Println(span.Name, "/", attributeOf(span, "graphql.processing.type"))
+	spans := exporter.GetSpans()
+	operation := spans[len(spans)-1]
+	for _, span := range spans {
+		child := span.Parent.SpanID() == operation.SpanContext.SpanID()
+		fmt.Println(span.Name, "/", attributeOf(span, "graphql.processing.type"), "/ child of the operation:", child)
 	}
 	// Output:
-	// GraphQL Document Parsing / parse
-	// GraphQL Document Validation / validate
-	// query / request
+	// GraphQL Document Parsing / parse / child of the operation: true
+	// GraphQL Document Validation / validate / child of the operation: true
+	// query / request / child of the operation: false
 }
 
 // Attributes that the application keeps in the context of the request.
@@ -301,16 +326,21 @@ func ExampleWithErrorMessages() {
 		otelgql.WithErrorMessages(),
 	))
 
-	graphql.Do(graphql.Params{Schema: schema, RequestString: `{ books { isbn } }`})
+	graphql.Do(graphql.Params{Schema: schema, RequestString: `{ books { isbn pages } }`})
 
 	operation := exporter.GetSpans()[0]
-	fmt.Println(operation.Name, "/", attributeOf(operation, "error.type"))
-	for _, attr := range operation.Events[0].Attributes {
-		fmt.Println(attr.Key, "=", strings.Split(attr.Value.AsString(), ".")[0])
+	fmt.Println(operation.Name, "/", attributeOf(operation, "error.type"), "/", attributeOf(operation, "graphql.error.count"), "errors")
+	for _, event := range operation.Events {
+		for _, attr := range event.Attributes {
+			fmt.Println(event.Name, ":", attr.Key, "=", strings.Split(attr.Value.AsString(), ".")[0])
+		}
 	}
 	// Output:
-	// GraphQL Operation / validation
-	// error.type = validation
-	// graphql.error.rule = FieldsOnCorrectTypeRule
-	// graphql.error.message = Cannot query field "isbn" on type "Book"
+	// GraphQL Operation / validation / 2 errors
+	// graphql.error : error.type = validation
+	// graphql.error : graphql.error.rule = FieldsOnCorrectTypeRule
+	// graphql.error : graphql.error.message = Cannot query field "isbn" on type "Book"
+	// graphql.error : error.type = validation
+	// graphql.error : graphql.error.rule = FieldsOnCorrectTypeRule
+	// graphql.error : graphql.error.message = Cannot query field "pages" on type "Book"
 }
