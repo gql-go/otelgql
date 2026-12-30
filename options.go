@@ -57,7 +57,7 @@ func WithOperationNameInSpanName() Option {
 }
 
 // WithOperationNameInMetrics adds the graphql.operation.name attribute to the
-// metrics of operations. Clients choose the names, and each one makes a new
+// metrics of operations, but graphql.server.request.active. Clients choose the names, and each one makes a new
 // series, so use it only when the operations are known.
 func WithOperationNameInMetrics() Option {
 	return func(c *config) { c.nameInMetrics = true }

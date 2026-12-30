@@ -198,6 +198,10 @@ func (e *Extension) phasesOf(ctx context.Context) *request {
 		return nil
 	}
 	req, _ := ctx.Value(requestKey{e}).(*request)
+	if req == nil || req.taken {
+		// Taken by an execution: these are the stages of another request.
+		return nil
+	}
 	return req
 }
 
@@ -339,9 +343,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		e.recordPhases(ctx, req, info.PlanCached, gqlerrors.KindUnknown)
 	}
 	if process == processingRequest {
-		if op.active = e.activeOptions[info.Type]; op.active != nil {
-			e.requestActive.Add(ctx, 1, op.active)
-		}
+		op.active = e.activeOptions[info.Type]
 		if e.config.phases {
 			op.executing = time.Now()
 		}
@@ -354,6 +356,10 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 	op, ok := ctx.Value(operationKey{e}).(*operation)
 	if !ok {
 		return ctx, func(*graphql.Result) {}
+	}
+	// Counted here, where the function that counts it out is returned.
+	if op.active != nil {
+		e.requestActive.Add(ctx, 1, op.active)
 	}
 	return ctx, func(result *graphql.Result) {
 		// Before the span ends, which may export it.

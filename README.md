@@ -45,7 +45,9 @@ The span of an operation has the kind `INTERNAL`, so that the span of the HTTP
 server around it stays the only `SERVER` one of the request. Pass
 `WithSpanKind(trace.SpanKindServer)` when nothing else records the request. Each
 span tells what it is in `graphql.processing.type`: `request`,
-`subscription_event`, `resolve`, `batch_resolve` or `dataloader_batch`.
+`subscription_event`, `resolve`, `batch_resolve`, `dataloader_batch`, `parse` or
+`validate`. The last two also have `graphql.plan.cached` when the plan came from
+a `PlanCache`.
 
 Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
@@ -92,7 +94,7 @@ new series.
 | --- | --- |
 | `WithSpanKind` | Sets the kind of the span of an operation |
 | `WithOperationNameInSpanName` | Names spans as `query GetUser` |
-| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations |
+| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations, but `graphql.server.request.active` |
 | `WithPhases` | Records the parsing and the validation as spans, and the duration of each stage |
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
 | `WithFieldDepth` | Limits those spans to the first levels of the result |

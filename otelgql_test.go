@@ -307,6 +307,7 @@ func TestActiveRequests(t *testing.T) {
 			during <- tel.sum("graphql.server.request.active")
 			return nil, errors.New("failed")
 		}},
+		"ok": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) { return "ok", nil }},
 	}})
 	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
 		otelgql.New(otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))),
@@ -324,6 +325,9 @@ func TestActiveRequests(t *testing.T) {
 	}
 	// Only the responses with errors, with how many each had.
 	tel.do("{ count a: count }", func(p *graphql.Params) { p.Schema = schema })
+	if result := tel.do("query Named { ok }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
 	tel.expectPoints("graphql.server.response.error_count", "1 sum=1 ", "2 sum=3 graphql.operation.type=query")
 }
 
