@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gql-go/graphql"
@@ -113,6 +114,10 @@ func (tel *telemetry) points(name string) []string {
 			case metricdata.Histogram[int64]:
 				for _, p := range d.DataPoints {
 					points = append(points, fmt.Sprint(p.Count, " sum=", p.Sum, " ", encode(p.Attributes)))
+				}
+			case metricdata.Sum[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, fmt.Sprint(p.Value, " ", encode(p.Attributes)))
 				}
 			}
 		}
@@ -302,10 +307,10 @@ func TestOperation(t *testing.T) {
 func TestActiveRequests(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.reader = sdkmetric.NewManualReader()
-	during := make(chan int64, 8)
+	during := make(chan []string, 8)
 	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
 		"count": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
-			during <- tel.sum("graphql.server.request.active")
+			during <- tel.points("graphql.server.request.active")
 			return nil, errors.New("failed")
 		}},
 		"ok": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) { return "ok", nil }},
@@ -316,19 +321,18 @@ func TestActiveRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tel.do("{ count }", func(p *graphql.Params) { p.Schema = schema })
+	tel.do("query Named { count }", func(p *graphql.Params) { p.Schema = schema })
 	tel.do("{ missing }", func(p *graphql.Params) { p.Schema = schema })
+	// One series, of the type of the operation and without its name.
 	select {
 	case got := <-during:
-		if got != 1 {
-			t.Errorf("%d active during the request, want 1", got)
+		if want := []string{"1 graphql.operation.type=query"}; !slices.Equal(got, want) {
+			t.Errorf("active during the request: %q, want %q", got, want)
 		}
 	default:
 		t.Fatal("the resolver did not run")
 	}
-	if got := tel.sum("graphql.server.request.active"); got != 0 {
-		t.Errorf("%d active after the requests, want 0", got)
-	}
+	tel.expectPoints("graphql.server.request.active", "0 graphql.operation.type=query")
 	// Only the responses with errors, with how many each had.
 	tel.do("query NamedFailure { count a: count }", func(p *graphql.Params) { p.Schema = schema })
 	if result := tel.do("query Named { ok }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
@@ -439,6 +443,11 @@ func TestPhases(t *testing.T) {
 // The execution is timed from its own hook: what other extensions do between
 // the start of the operation and that of the execution is not part of it.
 func TestPhases_ExecutionStart(t *testing.T) {
+	// With a clock that only the sleep below moves.
+	synctest.Test(t, testPhasesExecutionStart)
+}
+
+func testPhasesExecutionStart(t *testing.T) {
 	const delay = 200 * time.Millisecond
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.reader = sdkmetric.NewManualReader()
