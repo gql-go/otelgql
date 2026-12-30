@@ -136,6 +136,8 @@ type request struct {
 	document string
 	// operation is the name of the operation asked for, which may not exist.
 	operation string
+	// limits are those that the document was parsed with.
+	limits parser.ParseOptions
 
 	// taken is set by the execution of the request, so that another one, which
 	// a resolver starts with a context derived from this, does not take it.
@@ -175,7 +177,7 @@ func (e *Extension) GetResult(context.Context) interface{} { return nil }
 
 // Init implements graphql.Extension.
 func (e *Extension) Init(ctx context.Context, p *graphql.Params) context.Context {
-	return context.WithValue(ctx, requestKey{e}, &request{start: time.Now(), document: p.RequestString, operation: p.OperationName})
+	return context.WithValue(ctx, requestKey{e}, &request{start: time.Now(), document: p.RequestString, operation: p.OperationName, limits: p.ParseOptions})
 }
 
 // ParseDidStart implements graphql.Extension.
@@ -281,7 +283,7 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 		trace.WithSpanKind(e.config.spanKind), trace.WithTimestamp(req.start), trace.WithAttributes(processingRequest))
 	if span.IsRecording() {
 		// The operation is known unless looking for it is what failed.
-		e.recordDocument(span, req.document, req.operation, unknown == gqlerrors.KindValidation, unknown)
+		e.recordDocument(span, req.document, req.operation, unknown == gqlerrors.KindValidation, unknown, req.limits)
 		e.recordErrors(span, errs, unknown)
 	}
 	e.recordPhases(ctx, req, false, unknown)
@@ -291,9 +293,9 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 }
 
 // recordDocument records what the options ask of the text of a request, which
-// parsed unless failed is the kind of a syntax error, and for the operation
-// named operation when known is set.
-func (e *Extension) recordDocument(span trace.Span, text, operation string, known bool, failed gqlerrors.Kind) {
+// parsed with limits unless failed is the kind of a syntax error, and for the
+// operation named operation when known is set.
+func (e *Extension) recordDocument(span trace.Span, text, operation string, known bool, failed gqlerrors.Kind, limits parser.ParseOptions) {
 	if text == "" {
 		return
 	}
@@ -313,9 +315,8 @@ func (e *Extension) recordDocument(span trace.Span, text, operation string, know
 	if failed == gqlerrors.KindSyntax || !redacts && !signs {
 		return
 	}
-	// Parsed again, with the default limits: the hooks give the operation and
-	// not its document. A text that does not parse has neither.
-	doc, err := parser.Parse(parser.ParseParams{Source: text})
+	// Parsed again, since the hooks give the operation and not its document.
+	doc, err := parser.Parse(parser.ParseParams{Source: text, Options: limits})
 	if err != nil {
 		return
 	}
@@ -336,6 +337,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	var (
 		start    time.Time
 		document string
+		limits   parser.ParseOptions
 		kind     = e.spanKind
 		name     = info.Type
 		process  = processingRequest
@@ -349,7 +351,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	req, _ := ctx.Value(requestKey{e}).(*request)
 	if req != nil && !req.taken {
 		req.taken = true
-		start, document = req.start, req.document
+		start, document, limits = req.start, req.document, req.limits
 	} else {
 		req = nil
 		start = time.Now()
@@ -388,7 +390,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
 			document = string(loc.Source.Body)
 		}
-		e.recordDocument(span, document, info.Name, true, gqlerrors.KindUnknown)
+		e.recordDocument(span, document, info.Name, true, gqlerrors.KindUnknown, limits)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration, measured: measured}
 	if req != nil {

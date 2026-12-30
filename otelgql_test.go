@@ -762,6 +762,17 @@ func TestDocument(t *testing.T) {
 	}
 }
 
+// deepDocument nests deeper than the default limit of the parser.
+var deepDocument = strings.Repeat("{ a ", parser.DefaultMaxDepth+10) + strings.Repeat("}", parser.DefaultMaxDepth+10)
+
+func mustParse(text string) *ast.Document {
+	doc, err := parser.Parse(parser.ParseParams{Source: text, Options: parser.ParseOptions{MaxDepth: -1}})
+	if err != nil {
+		panic(err)
+	}
+	return doc
+}
+
 // What is recorded of a request that fails before its execution.
 func TestDocumentOfFailures(t *testing.T) {
 	all := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature()}
@@ -774,8 +785,10 @@ func TestDocumentOfFailures(t *testing.T) {
 		"limit": {query: `{ users { team } }`, maxDepth: 1},
 		// It does not parse, so there is nothing to redact.
 		"syntax": {query: `{ hello(in: "` + secret + `" }`},
-		"validation": {query: `query Q { missing(x: "` + secret + `") }`, operation: "Q",
-			document: "query Q {\n  missing(x: \"\")\n}", signature: `query Q{missing(x:"")}`},
+		"validation": {query: `query Q { missing(x: "` + secret + `", y: ["` + secret + `"], z: {k: "` + secret + `"}) }`, operation: "Q",
+			document: "query Q {\n  missing(x: \"\", y: [], z: {})\n}", signature: `query Q{missing(x:"",y:[],z:{})}`},
+		// Accepted by a limit of the server above the default one.
+		"deep": {query: deepDocument, maxDepth: -1, document: graphql.RedactLiterals(mustParse(deepDocument)), signature: "query" + strings.ReplaceAll(deepDocument, " ", "")},
 		// The operation asked for is the one that is not there.
 		"operation": {query: `query Q { hello(in: 3) }`, operation: secret, document: "query Q {\n  hello(in: 0)\n}"},
 	} {

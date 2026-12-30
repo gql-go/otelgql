@@ -116,8 +116,10 @@ func WithDocumentHash() Option {
 
 // WithOperationSignature records the graphql.OperationSignature of each
 // operation in the graphql.operation.signature attribute of its span: a text
-// that is the same for the requests of one operation whatever their values,
-// aliases and layout. It has the names that the client chose for the
+// that is the same for the requests of one operation whatever their numbers,
+// strings, lists and input objects, their aliases, order and layout. Enum
+// values and booleans stay, so requests that differ in one of them have
+// different signatures. It has the names that the client chose for the
 // operation, its variables and its fragments.
 func WithOperationSignature() Option {
 	return func(c *config) { c.signature = true }

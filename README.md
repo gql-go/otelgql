@@ -134,12 +134,14 @@ of the span of its operation:
 - `WithDocumentHash` records `graphql.document.hash`, the SHA-256 of the text
   as sent, such as `sha256:4004...`. It is the hash that persisted queries use.
 - `WithOperationSignature` records `graphql.operation.signature`, which is
-  the same for the requests of one operation whatever their values, aliases,
-  order and layout, as `graphql.OperationSignature` makes it: group by it.
+  the same for the requests of one operation whatever their numbers, strings,
+  lists and input objects, their aliases, order and layout, as
+  `graphql.OperationSignature` makes it: group by it. Enum values and booleans
+  stay, so `@include(if: true)` and `@include(if: false)` are two signatures.
 
 The first and the last parse the text again, for recorded spans only, with the
-default limits of the parser: a document that a server accepts with higher
-limits has neither.
+`ParseOptions` of the request. A request that the parser refused has neither,
+and one executed with `graphql.Execute` is parsed with the default limits.
 
 None of them is safe whatever the client is: the names of an operation, of its
 variables and of its fragments are the client's, and so are the aliases. Error
