@@ -412,6 +412,24 @@ func TestPhases(t *testing.T) {
 		"1 graphql.processing.type=parse", "1 graphql.processing.type=validate", "2 graphql.processing.type=execute")
 }
 
+// The execution is timed from its own hook: what other extensions do between
+// the start of the operation and that of the execution is not part of it.
+func TestPhases_ExecutionStart(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithPhases(), otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	ctx, _ := ext.OperationDidStart(context.Background(), graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}})
+	time.Sleep(delay)
+	_, finish := ext.ExecutionDidStart(ctx)
+	finish(&graphql.Result{})
+	tel.expectPoints("graphql.server.processing.duration", "1 graphql.processing.type=execute")
+	if seconds := tel.seconds("graphql.server.processing.duration"); seconds >= delay.Seconds() {
+		t.Errorf("the execution took %vs, with the %v before it", seconds, delay)
+	}
+}
+
 func TestPhasesOfFailures(t *testing.T) {
 	for query, want := range map[string]struct {
 		spans  []string
