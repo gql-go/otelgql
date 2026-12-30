@@ -35,7 +35,9 @@ request in `graphql.Params.Context`, so that the spans join its trace.
 The span of a batch resolver has `graphql.field.schema_coordinate` and
 `graphql.batch.size`, and that of a loader `graphql.dataloader.name` and
 `graphql.dataloader.batch.size`. When some of its calls or keys fail, either has
-their number in `graphql.batch.failed_count`.
+their number in `graphql.batch.failed_count`. These attributes are set once the
+span is known to be recorded, so a sampler sees the name of such a span and not
+its attributes.
 
 Without a filter, `WithFieldSpans` selects the fields to which the application
 gave a `Resolve` function, so those that `ObjectOf` derives from a struct have no

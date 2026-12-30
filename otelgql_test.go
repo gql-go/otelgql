@@ -749,6 +749,42 @@ func TestBatches(t *testing.T) {
 		"1 sum=3 graphql.batch.kind=loader,graphql.batch.name=teams")
 }
 
+// What is recorded for a batch is kept by its name. Names beyond those that an
+// application has, such as one made for each request, are recorded all the same.
+func TestBatchNames(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader), sdkmetric.WithCardinalityLimit(5000))))
+	const names = 1200
+	var wg sync.WaitGroup
+	for i := range names {
+		wg.Go(func() {
+			for _, kind := range []graphql.BatchKind{graphql.BatchField, graphql.BatchLoader} {
+				for range 2 {
+					_, finish := ext.BatchDidStart(context.Background(), graphql.BatchInfo{Kind: kind, Name: fmt.Sprint("n", i), Size: 3})
+					finish(0, nil)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	points := tel.points("graphql.batch.size")
+	if len(points) != 2*names {
+		t.Fatalf("%d series, want %d", len(points), 2*names)
+	}
+	for _, kind := range []string{"field", "loader"} {
+		for _, name := range []string{"n0", "n1199"} {
+			if want := "2 sum=6 graphql.batch.kind=" + kind + ",graphql.batch.name=" + name; !slices.Contains(points, want) {
+				t.Errorf("no point %q", want)
+			}
+		}
+	}
+	if spans := len(tel.spans.Ended()); spans != 4*names {
+		t.Errorf("%d spans, want %d", spans, 4*names)
+	}
+}
+
 func TestBatchPanic(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.do("{ users { broken } }")

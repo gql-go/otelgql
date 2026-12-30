@@ -38,9 +38,14 @@ type Extension struct {
 	batchSize       metric.Int64Histogram
 
 	requestActive metric.Int64UpDownCounter
-	// activeOptions holds the attributes of requestActive for each type of
-	// operation, made once: the counter changes twice in every request.
-	activeOptions map[string]metric.MeasurementOption
+
+	// spanKind is the option for the kind of the span of an operation.
+	spanKind trace.SpanStartOption
+
+	// operations holds the attributes of the metrics of each type of operation,
+	// and batches those of each batch.
+	operations map[string]*measured
+	batches    batches
 
 	errorCount         metric.Int64Histogram
 	processingDuration metric.Float64Histogram
@@ -103,12 +108,16 @@ func New(opts ...Option) *Extension {
 		otel.Handle(err)
 	}
 	e.processingDuration = duration(metricProcessingDuration, "Duration of the stages of GraphQL requests.")
-	e.activeOptions = map[string]metric.MeasurementOption{}
+	e.spanKind = trace.WithSpanKind(e.config.spanKind)
+	e.operations = map[string]*measured{}
 	for _, operation := range []string{"query", "mutation", "subscription"} {
-		e.activeOptions[operation] = metric.WithAttributeSet(attribute.NewSet(semconv.GraphQLOperationTypeKey.String(operation)))
+		e.operations[operation] = newMeasured(semconv.GraphQLOperationTypeKey.String(operation))
 	}
 	return e
 }
+
+// internalKind is the option for the kind of the span of a subscription event.
+var internalKind = trace.WithSpanKind(trace.SpanKindInternal)
 
 // The keys of the context values hold the extension, since a schema may have
 // more than one, such as to send its spans to two providers.
@@ -138,10 +147,13 @@ type operation struct {
 	span     trace.Span
 	attrs    []attribute.KeyValue
 	duration metric.Float64Histogram
+	// measured has the attributes of attrs made once, or is nil when they have
+	// the name of the operation.
+	measured *measured
 
 	// active holds the attributes of the request counted in requestActive, or
 	// is nil for what is not counted.
-	active metric.MeasurementOption
+	active []metric.AddOption
 	// staged tells that the duration of the execution is recorded, as a stage.
 	staged bool
 }
@@ -285,14 +297,16 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	var (
 		start    time.Time
 		document string
-		kind     = e.config.spanKind
+		kind     = e.spanKind
 		name     = info.Type
 		process  = processingRequest
 		duration = e.requestDuration
-		typeAttr = semconv.GraphQLOperationTypeKey.String(info.Type)
-		attrs    = []attribute.KeyValue{typeAttr}
-		options  []trace.SpanStartOption
+		measured = e.operations[info.Type]
+		// With room for the name and for what the span is.
+		attrs   = make([]attribute.KeyValue, 1, 3)
+		options = make([]trace.SpanStartOption, 0, 6)
 	)
+	attrs[0] = semconv.GraphQLOperationTypeKey.String(info.Type)
 	req, _ := ctx.Value(requestKey{e}).(*request)
 	if req != nil && !req.taken {
 		req.taken = true
@@ -304,25 +318,25 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 			// The context is that of the subscription, which may last for
 			// days: each event has a trace of its own, linked to it. So has
 			// one that a transport runs with Execute.
-			kind, name, duration, process = trace.SpanKindInternal, spanSubscriptionEvent, e.eventDuration, processingEvent
+			kind, name, duration, process = internalKind, spanSubscriptionEvent, e.eventDuration, processingEvent
 			options = append(options, trace.WithNewRoot())
 			if parent := trace.SpanContextFromContext(ctx); parent.IsValid() {
 				options = append(options, trace.WithLinks(trace.Link{SpanContext: parent}))
 			}
 		}
 	}
-	metricAttrs := attrs
+	metricAttrs := attrs[:1:1]
 	if info.Name != "" {
 		attrs = append(attrs, semconv.GraphQLOperationName(info.Name))
 		if e.config.nameInSpanName {
 			name += " " + info.Name
 		}
 		if e.config.nameInMetrics {
-			metricAttrs = attrs
+			metricAttrs, measured = attrs[:2:2], nil
 		}
 	}
-	options = append(options, trace.WithSpanKind(kind), trace.WithTimestamp(start),
-		trace.WithAttributes(attrs...), trace.WithAttributes(process))
+	attrs = append(attrs, process)
+	options = append(options, kind, trace.WithTimestamp(start), trace.WithAttributes(attrs...))
 
 	ctx, span := e.tracer.Start(ctx, name, options...)
 	recording := span.IsRecording()
@@ -330,7 +344,6 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		span.SetAttributes(e.config.operationAttributes(ctx, info)...)
 		// Again, so that none of them takes the place of one of these.
 		span.SetAttributes(attrs...)
-		span.SetAttributes(process)
 	}
 	if recording && e.config.document != nil {
 		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
@@ -338,12 +351,14 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		}
 		e.recordDocument(span, document)
 	}
-	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration}
+	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration, measured: measured}
 	if req != nil {
 		e.recordPhases(ctx, req, info.PlanCached, gqlerrors.KindUnknown)
 	}
 	if process == processingRequest {
-		op.active = e.activeOptions[info.Type]
+		if counted := e.operations[info.Type]; counted != nil {
+			op.active = counted.counted
+		}
 		if e.config.phases {
 			op.staged = true
 		}
@@ -359,7 +374,7 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 	}
 	// Counted here, where the function that counts it out is returned.
 	if op.active != nil {
-		e.requestActive.Add(ctx, 1, op.active)
+		e.requestActive.Add(ctx, 1, op.active...)
 	}
 	// From here, so that the start hooks of other extensions are not part of it.
 	var executing time.Time
@@ -371,20 +386,33 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 		now := time.Now()
 		// First, since ending the span may take as long as exporting it.
 		if op.active != nil {
-			e.requestActive.Add(ctx, -1, op.active)
+			e.requestActive.Add(ctx, -1, op.active...)
 		}
 		elapsed := now.Sub(op.start)
-		attrs := op.attrs
 		failed := result != nil && len(result.Errors) > 0
+		// The attributes made once, unless they have the name of the operation.
+		var counted, timed []metric.RecordOption
+		if op.measured != nil {
+			counted, timed = op.measured.ok, op.measured.ok
+		} else {
+			counted = []metric.RecordOption{metric.WithAttributes(op.attrs...)}
+			timed = counted
+		}
 		if failed {
-			e.errorCount.Record(ctx, int64(len(result.Errors)), metric.WithAttributes(attrs...))
-			attrs = append(attrs[:len(attrs):len(attrs)], resultErrorType(result.Errors, gqlerrors.KindUnknown))
+			e.errorCount.Record(ctx, int64(len(result.Errors)), counted...)
+			rank := resultErrorRank(result.Errors, gqlerrors.KindUnknown)
+			if op.measured != nil {
+				timed = op.measured.failed[rank]
+			} else {
+				with := append(op.attrs[:len(op.attrs):len(op.attrs)], typeOf(rank))
+				timed = []metric.RecordOption{metric.WithAttributes(with...)}
+			}
 			if op.span.IsRecording() {
 				e.recordErrors(op.span, result.Errors, gqlerrors.KindUnknown)
 			}
 		}
 		op.span.End()
-		op.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+		op.duration.Record(ctx, elapsed.Seconds(), timed...)
 		if op.staged {
 			stage := []attribute.KeyValue{processingExecute}
 			if failed {
@@ -431,41 +459,32 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 
 // BatchDidStart implements graphql.BatchExtension.
 func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (graphql.BatchContextFunc, graphql.BatchFinishFunc) {
-	kind := "field"
-	if info.Kind == graphql.BatchLoader {
-		kind = "loader"
-	}
-	// The metrics name both kinds alike, and the spans of loaders as the draft
-	// of the conventions does.
-	attrs := []attribute.KeyValue{keyBatchKind.String(kind)}
-	name, nameKey := spanBatch, keyFieldCoordinate
-	spanAttrs := make([]attribute.KeyValue, 2, 3)
-	if info.Kind == graphql.BatchLoader {
-		name, nameKey = spanLoaderBatch, keyLoaderName
-		spanAttrs[0], spanAttrs[1] = processingLoader, keyLoaderBatchSize.Int(info.Size)
-	} else {
-		spanAttrs[0], spanAttrs[1] = processingBatch, keyBatchSize.Int(info.Size)
-	}
-	if info.Name != "" {
-		attrs = append(attrs, keyBatchName.String(info.Name))
-		name += " " + info.Name
-		spanAttrs = append(spanAttrs, nameKey.String(info.Name))
-	}
+	b := e.batches.of(info)
 	start := time.Now()
-	ctx, span := e.tracer.Start(ctx, name, trace.WithTimestamp(start), trace.WithAttributes(spanAttrs...))
+	// The attributes are set once the span is known to be recorded, so a
+	// sampler does not see them: it has the name of the span.
+	ctx, span := e.tracer.Start(ctx, b.span)
+	if span.IsRecording() {
+		if b.name.Valid() {
+			span.SetAttributes(b.process, b.size.Int(info.Size), b.name)
+		} else {
+			span.SetAttributes(b.process, b.size.Int(info.Size))
+		}
+	}
 	withSpan := func(ctx context.Context) context.Context { return trace.ContextWithSpan(ctx, span) }
 
 	return withSpan, func(failed int, err error) {
 		elapsed := time.Since(start)
-		e.batchSize.Record(ctx, int64(info.Size), metric.WithAttributes(attrs...))
+		e.batchSize.Record(ctx, int64(info.Size), b.measured.ok...)
+		timed := b.measured.ok
 		if err != nil {
-			attrs = append(attrs, resolverErrorType(err))
+			timed = b.measured.failed[resolverErrorRank(err)]
 			if span.IsRecording() {
 				e.recordFailure(span, err)
 				span.SetAttributes(keyBatchFailed.Int(failed))
 			}
 		}
 		span.End()
-		e.batchDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+		e.batchDuration.Record(ctx, elapsed.Seconds(), timed...)
 	}
 }
