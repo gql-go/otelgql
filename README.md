@@ -103,7 +103,9 @@ new series.
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
 | `WithFieldDepth` | Limits those spans to the first levels of the result |
 | `WithOperationAttributes` | Adds attributes of the application, such as the client or the tenant, to the span of each operation |
-| `WithDocument` | Records the text of the request, after a function redacts it |
+| `WithDocument` | Records the text of the request without its values, or as a function of the application returns it |
+| `WithDocumentHash` | Records the SHA-256 of the text of the request as sent |
+| `WithOperationSignature` | Records a text that is the same for every request of one operation |
 | `WithErrorMessages` | Records the messages of errors |
 | `WithFieldPaths` | Records the path of a field in the result, such as `users[0].name`, in its span and in the events of its errors |
 
@@ -115,12 +117,40 @@ The function of `WithOperationAttributes` receives the context of the request,
 where the application keeps what identifies it, and the operation. Its
 attributes go to the span only: in a metric, each value would be a new series.
 
-Clients choose operation names, so the two options about them are for applications that
-know their operations, such as those with persisted queries. Documents, error
-messages and paths, whose aliases the client chooses, may hold what a client
-sent, so they are recorded only when asked for. No attribute has the values of
-variables, but the message of an error may quote one: that of an invalid
-variable does.
+Clients choose operation names, so the two options about them are for
+applications that know their operations, such as those with persisted queries.
+
+### The document
+
+Three options record something of the text of a request, each in an attribute
+of the span of its operation:
+
+- `WithDocument(nil)` records the text in `graphql.document` without the values
+  that a client wrote in it: each number is `0`, each string `""`, each list
+  `[]` and each input object `{}`, as `graphql.RedactLiterals` prints it. Enum
+  values, booleans, names and aliases stay. A request that does not parse has
+  no text. With a function, the function receives the text as sent and returns
+  what to record.
+- `WithDocumentHash` records `graphql.document.hash`, the SHA-256 of the text
+  as sent, such as `sha256:4004...`. It is the hash that persisted queries use.
+- `WithOperationSignature` records `graphql.operation.signature`, which is
+  the same for the requests of one operation whatever their numbers, strings,
+  lists and input objects, their aliases, order and layout, as
+  `graphql.OperationSignature` makes it: group by it. Enum values and booleans
+  stay, so `@include(if: true)` and `@include(if: false)` are two signatures.
+
+The redacted text and the signature come from parsing the text again, for
+recorded spans only, with the `ParseOptions` of the request. A request that the
+parser refused has neither; a function given to `WithDocument` still receives
+its text. For `graphql.Execute`, the text is the source of the document, parsed
+with the default limits: a document that the application changed after parsing
+it is recorded as it was parsed.
+
+None of them is safe whatever the client is: the names of an operation, of its
+variables and of its fragments are the client's, and so are the aliases. Error
+messages and paths may also hold what a client sent, so they are recorded only
+when asked for. No attribute has the values of variables, but the message of
+an error may quote one: that of an invalid variable does.
 
 ## Names
 

@@ -11,10 +11,13 @@ package otelgql
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"github.com/gql-go/graphql"
 	"github.com/gql-go/graphql/gqlerrors"
+	"github.com/gql-go/graphql/language/parser"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -131,6 +134,10 @@ type (
 type request struct {
 	start    time.Time
 	document string
+	// operation is the name of the operation asked for, which may not exist.
+	operation string
+	// limits are those that the document was parsed with.
+	limits parser.ParseOptions
 
 	// taken is set by the execution of the request, so that another one, which
 	// a resolver starts with a context derived from this, does not take it.
@@ -170,7 +177,7 @@ func (e *Extension) GetResult(context.Context) interface{} { return nil }
 
 // Init implements graphql.Extension.
 func (e *Extension) Init(ctx context.Context, p *graphql.Params) context.Context {
-	return context.WithValue(ctx, requestKey{e}, &request{start: time.Now(), document: p.RequestString})
+	return context.WithValue(ctx, requestKey{e}, &request{start: time.Now(), document: p.RequestString, operation: p.OperationName, limits: p.ParseOptions})
 }
 
 // ParseDidStart implements graphql.Extension.
@@ -275,7 +282,8 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 	ctx, span := e.tracer.Start(ctx, spanUnknownOperation,
 		trace.WithSpanKind(e.config.spanKind), trace.WithTimestamp(req.start), trace.WithAttributes(processingRequest))
 	if span.IsRecording() {
-		e.recordDocument(span, req.document)
+		// The operation is known unless looking for it is what failed.
+		e.recordDocument(span, req.document, req.operation, unknown == gqlerrors.KindValidation, unknown, req.limits)
 		e.recordErrors(span, errs, unknown)
 	}
 	e.recordPhases(ctx, req, false, unknown)
@@ -284,12 +292,43 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 	e.errorCount.Record(ctx, int64(len(errs)))
 }
 
-func (e *Extension) recordDocument(span trace.Span, document string) {
-	if e.config.document == nil || document == "" {
+// recordDocument records what the options ask of the text of a request, which
+// parsed with limits unless failed is the kind of a syntax error, and for the
+// operation named operation when known is set.
+func (e *Extension) recordDocument(span trace.Span, text, operation string, known bool, failed gqlerrors.Kind, limits parser.ParseOptions) {
+	if text == "" {
 		return
 	}
-	if document = e.config.redacted(document); document != "" {
-		span.SetAttributes(semconv.GraphQLDocument(document))
+	if e.config.documentHash {
+		sum := sha256.Sum256([]byte(text))
+		span.SetAttributes(keyDocumentHash.String("sha256:" + hex.EncodeToString(sum[:])))
+	}
+	if e.config.document && e.config.redact != nil {
+		if redacted := e.config.redacted(text); redacted != "" {
+			span.SetAttributes(semconv.GraphQLDocument(redacted))
+		}
+	}
+	redacts := e.config.document && e.config.redact == nil
+	signs := e.config.signature && known
+	// What the parser of the request refused is not parsed again, with other
+	// limits.
+	if failed == gqlerrors.KindSyntax || !redacts && !signs {
+		return
+	}
+	// Parsed again, since the hooks give the operation and not its document.
+	doc, err := parser.Parse(parser.ParseParams{Source: text, Options: limits})
+	if err != nil {
+		return
+	}
+	if redacts {
+		if redacted := graphql.RedactLiterals(doc); redacted != "" {
+			span.SetAttributes(semconv.GraphQLDocument(redacted))
+		}
+	}
+	if signs {
+		if signature, err := graphql.OperationSignature(doc, operation); err == nil {
+			span.SetAttributes(keyOperationSignature.String(signature))
+		}
 	}
 }
 
@@ -298,6 +337,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	var (
 		start    time.Time
 		document string
+		limits   parser.ParseOptions
 		kind     = e.spanKind
 		name     = info.Type
 		process  = processingRequest
@@ -311,7 +351,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 	req, _ := ctx.Value(requestKey{e}).(*request)
 	if req != nil && !req.taken {
 		req.taken = true
-		start, document = req.start, req.document
+		start, document, limits = req.start, req.document, req.limits
 	} else {
 		req = nil
 		start = time.Now()
@@ -346,11 +386,11 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		// Again, so that none of them takes the place of one of these.
 		span.SetAttributes(attrs...)
 	}
-	if recording && e.config.document != nil {
+	if recording && e.config.recordsDocument() {
 		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
 			document = string(loc.Source.Body)
 		}
-		e.recordDocument(span, document)
+		e.recordDocument(span, document, info.Name, true, gqlerrors.KindUnknown, limits)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration, measured: measured}
 	if req != nil {

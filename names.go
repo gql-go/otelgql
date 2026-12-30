@@ -26,6 +26,9 @@ const (
 	keyProcessingType = attribute.Key("graphql.processing.type")
 	keyPlanCached     = attribute.Key("graphql.plan.cached")
 
+	keyDocumentHash       = attribute.Key("graphql.document.hash")
+	keyOperationSignature = attribute.Key("graphql.operation.signature")
+
 	keyErrorCount   = attribute.Key("graphql.error.count")
 	keyErrorMessage = attribute.Key("graphql.error.message")
 	keyErrorRule    = attribute.Key("graphql.error.rule")

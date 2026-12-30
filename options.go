@@ -21,7 +21,10 @@ type config struct {
 	errorMessages  bool
 	phases         bool
 	fieldPaths     bool
-	document       func(string) string
+	document       bool
+	redact         func(string) string
+	documentHash   bool
+	signature      bool
 	fields         func(*graphql.ResolveInfo) bool
 	fieldDepth     int
 	attributes     func(context.Context, graphql.OperationInfo) []attribute.KeyValue
@@ -91,16 +94,35 @@ func WithFieldPaths() Option {
 	return func(c *config) { c.fieldPaths = true }
 }
 
-// WithDocument records the text of the request, which may hold values that the
-// client wrote in it, as the graphql.document attribute of its span. redact
-// returns the text to record, and an empty one is left out; a nil redact
-// records the text as it is. It is called for sampled requests only,
-// concurrently for concurrent requests. When it panics, the text is left out.
+// WithDocument records the text of the request as the graphql.document
+// attribute of its span. With a nil redact, the text is that of
+// graphql.RedactLiterals: numbers, strings, lists and input objects are replaced,
+// and names, aliases, enum values and booleans stay; a request that does not
+// parse has no text. Otherwise redact receives the text as sent and returns
+// the one to record, and an empty one is left out. It is called only for the
+// requests whose span is recorded, concurrently for concurrent requests, and
+// when it panics the text is left out.
 func WithDocument(redact func(document string) string) Option {
-	if redact == nil {
-		redact = func(document string) string { return document }
-	}
-	return func(c *config) { c.document = redact }
+	return func(c *config) { c.document, c.redact = true, redact }
+}
+
+// WithDocumentHash records the SHA-256 of the text of the request as sent, as
+// "sha256:" and its hexadecimal digits, in the graphql.document.hash attribute
+// of its span. It is the hash that persisted queries use, and tells requests
+// with the same text apart from others without recording the text.
+func WithDocumentHash() Option {
+	return func(c *config) { c.documentHash = true }
+}
+
+// WithOperationSignature records the graphql.OperationSignature of each
+// operation in the graphql.operation.signature attribute of its span: a text
+// that is the same for the requests of one operation whatever their numbers,
+// strings, lists and input objects, their aliases, order and layout. Enum
+// values and booleans stay, so requests that differ in one of them have
+// different signatures. It has the names that the client chose for the
+// operation, its variables and its fragments.
+func WithOperationSignature() Option {
+	return func(c *config) { c.signature = true }
 }
 
 // WithFieldSpans adds a span for each field that filter reports true for. A
@@ -162,7 +184,13 @@ func (c *config) operationAttributes(ctx context.Context, operation graphql.Oper
 // redacted calls the function of WithDocument.
 func (c *config) redacted(document string) string {
 	defer handlePanic("the function of WithDocument")
-	return c.document(document)
+	return c.redact(document)
+}
+
+// recordsDocument reports whether something of the text of a request is
+// recorded.
+func (c *config) recordsDocument() bool {
+	return c.document || c.documentHash || c.signature
 }
 
 // handlePanic, deferred, reports a panic of function, which is the
