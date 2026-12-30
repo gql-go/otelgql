@@ -60,10 +60,15 @@ jobs:
           # A release requires released versions, not a commit of another
           # module or a local copy of it (AGENTS.md, rule 6).
           fail() { echo "::error::$1"; exit 1; }
-          # The modules that go.mod requires directly, each marked when replaced.
-          direct=$(go list -m -f '{{if and (not .Main) (not .Indirect)}}{{.Path}}@{{.Version}}{{if .Replace}} replaced{{end}}{{end}}' all)
-          replaced=$(grep ' replaced$' <<<"$direct" || true)
-          [ -z "$replaced" ] || fail "go.mod replaces: $replaced"
+          # Any replace directive, also of a module that is required indirectly.
+          # Read whole first: in a pipe, grep would stop at its match and fail the
+          # command that is still writing.
+          mod=$(go mod edit -json)
+          if grep -q '"Replace": \[' <<<"$mod"; then
+            fail "go.mod has a replace directive."
+          fi
+          # The modules that go.mod requires directly.
+          direct=$(go list -m -f '{{if and (not .Main) (not .Indirect)}}{{.Path}}@{{.Version}}{{end}}' all)
           # A pseudo-version ends in a timestamp and a commit.
           unreleased=$(grep -E -- '[-.][0-9]{14}-[0-9a-f]{12}$' <<<"$direct" || true)
           [ -z "$unreleased" ] || fail "go.mod requires versions that are not released: $unreleased"
