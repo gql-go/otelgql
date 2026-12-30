@@ -762,7 +762,7 @@ func TestBatchNames(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample())
 	tel.reader = sdkmetric.NewManualReader()
 	ext := otelgql.New(otelgql.WithTracerProvider(tel.tracer),
-		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader), sdkmetric.WithCardinalityLimit(5000))))
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader), sdkmetric.WithCardinalityLimit(10000))))
 	const names = 1200
 	var wg sync.WaitGroup
 	for i := range names {
@@ -772,6 +772,8 @@ func TestBatchNames(t *testing.T) {
 					_, finish := ext.BatchDidStart(context.Background(), graphql.BatchInfo{Kind: kind, Name: fmt.Sprint("n", i), Size: 3})
 					finish(0, nil)
 				}
+				_, finish := ext.BatchDidStart(context.Background(), graphql.BatchInfo{Kind: kind, Name: fmt.Sprint("n", i), Size: 3})
+				finish(3, errors.New("failed"))
 			}
 		})
 	}
@@ -780,23 +782,40 @@ func TestBatchNames(t *testing.T) {
 	if len(points) != 2*names {
 		t.Fatalf("%d series, want %d", len(points), 2*names)
 	}
+	// Each name has its calls and its failure, kept or not.
+	durations := tel.points("graphql.batch.duration")
+	recorded := map[string]bool{}
+	for _, point := range slices.Concat(points, durations) {
+		recorded[point] = true
+	}
 	for _, kind := range []string{"field", "loader"} {
-		for _, name := range []string{"n0", "n1199"} {
-			if want := "2 sum=6 graphql.batch.kind=" + kind + ",graphql.batch.name=" + name; !slices.Contains(points, want) {
-				t.Errorf("no point %q", want)
+		for i := range names {
+			attrs := fmt.Sprint("graphql.batch.kind=", kind, ",graphql.batch.name=n", i)
+			for _, want := range []string{"3 sum=9 " + attrs, "2 " + attrs, "1 error.type=resolver," + attrs} {
+				if !recorded[want] {
+					t.Fatalf("no point %q", want)
+				}
 			}
 		}
 	}
-	if spans := len(tel.spans.Ended()); spans != 4*names {
-		t.Errorf("%d spans, want %d", spans, 4*names)
+	if len(durations) != 4*names {
+		t.Errorf("%d series of durations, want %d", len(durations), 4*names)
+	}
+	if spans := len(tel.spans.Ended()); spans != 6*names {
+		t.Errorf("%d spans, want %d", spans, 6*names)
 	}
 }
 
 // seenBySampler is a sampler that samples everything and keeps the attributes
 // each span starts with.
-type seenBySampler struct{ attrs map[string]string }
+type seenBySampler struct {
+	mu    sync.Mutex
+	attrs map[string]string
+}
 
 func (s *seenBySampler) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.attrs[p.Name] = encode(attribute.NewSet(p.Attributes...))
 	return sdktrace.AlwaysSample().ShouldSample(p)
 }
