@@ -41,7 +41,11 @@ jobs:
           echo "LATEST=$latest" >>"$GITHUB_ENV"
 
       - name: Check that the dependencies are released
-        run: .github/scripts/release-deps.sh
+        run: |
+          .github/scripts/release-deps.sh
+          # The tests do not load a requirement that no package uses, so a
+          # version of it that does not exist would pass them.
+          go mod tidy -diff
 
       - name: Test
         run: |
