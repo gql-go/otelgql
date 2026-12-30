@@ -21,6 +21,7 @@ replaced=$(jq -r '.Replace[]? | .Old.Path' <<<"$mod")
 # What go.mod declares, not what the build selects: a module required further
 # down may select a released version over the commit written here.
 direct=$(jq -r '.Require[]? | select(.Indirect != true) | "\(.Path)@\(.Version)"' <<<"$mod")
-# A pseudo-version ends in a timestamp and a commit.
-unreleased=$(grep -E -- '[-.][0-9]{14}-[0-9a-f]{12}(\+incompatible)?$' <<<"$direct" || true)
+# The three forms of a pseudo-version: vX.0.0-, vX.Y.Z-0. and vX.Y.Z-pre.0.,
+# then a timestamp and a commit.
+unreleased=$(grep -E -- '@v[0-9]+\.(0\.0-|[0-9]+\.[0-9]+-([^+]*\.)?0\.)[0-9]{14}-[0-9a-f]{12}(\+incompatible)?$' <<<"$direct" || true)
 [ -z "$unreleased" ] || fail "go.mod requires versions that are not released: $unreleased"

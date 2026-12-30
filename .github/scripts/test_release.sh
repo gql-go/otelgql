@@ -59,6 +59,9 @@ check "version with a suffix" "fail:must look like" version "$empty" v0.1.0-rc.1
 check "another branch" "fail:Run the release from master" version "$empty" v0.1.0 refs/heads/feature
 check "first release that is a patch" "fail:ends in .0" version "$empty" v0.1.1 refs/heads/master
 check "patch of a line with no release" "fail:No release of this line" version "$empty" v0.1.1 refs/heads/release-0.1
+mkdir "$work/plain"
+check "outside a repository" "fail:Could not list the tags" env GIT_CEILING_DIRECTORIES="$work" \
+	bash -c 'cd "$1" && "$2" v0.1.0 refs/heads/master' _ "$work/plain" "$scripts/release-version.sh"
 
 tagged=$(repo tagged v0.1.0 v0.1.1 v0.2.0 v0.2.1-rc.1 other)
 check "patch from master" "ok:v0.2.0" version "$tagged" v0.2.1 refs/heads/master
@@ -88,7 +91,8 @@ deps() {
 check "released requirements" "ok:" deps released \
 	"require example.com/a v1.2.3" \
 	"require example.com/b v2.0.0+incompatible" \
-	"require example.com/c v1.0.0-rc.1"
+	"require example.com/c v1.0.0-rc.1" \
+	"require example.com/d v1.2.3-preview.20261230145625-b893137f356c"
 check "no requirements" "ok:" deps none
 check "commit after a release" "fail:example.com/a@v0.20.1-0.20261230145625-b893137f356c" deps after \
 	"require example.com/a v0.20.1-0.20261230145625-b893137f356c"

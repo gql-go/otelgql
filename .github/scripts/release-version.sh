@@ -33,7 +33,8 @@ if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
 fi
 
 # Only the first release, from master, has no tag to compare with.
-latest=$(git tag -l "$pattern" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+tags=$(git tag -l "$pattern" --sort=-v:refname) || fail "Could not list the tags."
+latest=$(awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }' <<<"$tags")
 if [ -z "$latest" ] && [ "$ref" != refs/heads/master ]; then
 	fail "No release of this line to patch: no tag matches $pattern."
 fi
