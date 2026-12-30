@@ -120,6 +120,26 @@ func (tel *telemetry) points(name string) []string {
 	return points
 }
 
+// sum returns the value of a counter.
+func (tel *telemetry) sum(name string) int64 {
+	tel.t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := tel.reader.Collect(context.Background(), &data); err != nil {
+		tel.t.Fatal(err)
+	}
+	total := int64(0)
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if d, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == name {
+				for _, p := range d.DataPoints {
+					total += p.Value
+				}
+			}
+		}
+	}
+	return total
+}
+
 // seconds returns the sum of a metric of durations.
 func (tel *telemetry) seconds(name string) float64 {
 	tel.t.Helper()
@@ -276,6 +296,103 @@ func TestOperation(t *testing.T) {
 		t.Errorf("kind %v, status %v", span.SpanKind(), span.Status())
 	}
 	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+}
+
+func TestActiveRequests(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	during := make(chan int64, 8)
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"count": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			during <- tel.sum("graphql.server.request.active")
+			return nil, errors.New("failed")
+		}},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tel.do("{ count }", func(p *graphql.Params) { p.Schema = schema })
+	tel.do("{ missing }", func(p *graphql.Params) { p.Schema = schema })
+	if got := <-during; got != 1 {
+		t.Errorf("%d active during the request, want 1", got)
+	}
+	if got := tel.sum("graphql.server.request.active"); got != 0 {
+		t.Errorf("%d active after the requests, want 0", got)
+	}
+	// Only the responses with errors, with how many each had.
+	tel.do("{ count a: count }", func(p *graphql.Params) { p.Schema = schema })
+	tel.expectPoints("graphql.server.response.error_count", "1 sum=1 ", "2 sum=3 graphql.operation.type=query")
+}
+
+func TestPhases(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithPhases())
+	cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+	cached := func(p *graphql.Params) { p.PlanCache = cache }
+	tel.do("{ plain }", cached)
+	tel.expectNames("GraphQL Document Parsing", "GraphQL Document Validation", "query")
+	request := tel.span("query")
+	for _, name := range []string{"GraphQL Document Parsing", "GraphQL Document Validation"} {
+		span := tel.span(name)
+		expectChild(t, span, request)
+		if span.StartTime().Before(request.StartTime()) || span.EndTime().After(request.EndTime()) || span.EndTime().Before(span.StartTime()) {
+			t.Errorf("%s runs from %v to %v, outside the request", name, span.StartTime(), span.EndTime())
+		}
+	}
+	expectAttrs(t, tel.span("GraphQL Document Parsing"), "graphql.processing.type=parse")
+	if parse, validation := tel.span("GraphQL Document Parsing"), tel.span("GraphQL Document Validation"); validation.StartTime().Before(parse.EndTime()) {
+		t.Error("validation starts before the parsing ends")
+	}
+
+	// The same request again has its plan from the cache.
+	tel.spans.Reset()
+	tel.do("{ plain }", cached)
+	expectAttrs(t, tel.span("GraphQL Document Validation"), "graphql.plan.cached=true,graphql.processing.type=validate")
+	tel.expectPoints("graphql.server.processing.duration",
+		"1 graphql.plan.cached=true,graphql.processing.type=parse", "1 graphql.plan.cached=true,graphql.processing.type=validate",
+		"1 graphql.processing.type=parse", "1 graphql.processing.type=validate", "2 graphql.processing.type=execute")
+}
+
+func TestPhasesOfFailures(t *testing.T) {
+	for query, want := range map[string]struct {
+		spans  []string
+		failed string
+		points []string
+	}{
+		"{": {[]string{"GraphQL Document Parsing", "GraphQL Operation"}, "GraphQL Document Parsing",
+			[]string{"1 error.type=syntax,graphql.processing.type=parse"}},
+		"{ missing }": {[]string{"GraphQL Document Parsing", "GraphQL Document Validation", "GraphQL Operation"}, "GraphQL Document Validation",
+			[]string{"1 error.type=validation,graphql.processing.type=validate", "1 graphql.processing.type=parse"}},
+		"{ fail }": {[]string{"GraphQL Document Parsing", "GraphQL Document Validation", "query"}, "",
+			[]string{"1 error.type=resolver,graphql.processing.type=execute", "1 graphql.processing.type=parse", "1 graphql.processing.type=validate"}},
+	} {
+		tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithPhases())
+		tel.do(query)
+		tel.expectNames(want.spans...)
+		for _, span := range tel.spans.Ended() {
+			if strings.HasPrefix(span.Name(), "GraphQL Document") && (span.Status().Code == codes.Error) != (span.Name() == want.failed) {
+				t.Errorf("%s: status of %q is %v", query, span.Name(), span.Status())
+			}
+		}
+		tel.expectPoints("graphql.server.processing.duration", want.points...)
+	}
+}
+
+// Without the option, and for a request that is not sampled, the stages have no
+// spans; the second still has their durations.
+func TestPhasesOffAndUnsampled(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ plain }")
+	tel.expectNames("query")
+	tel.expectPoints("graphql.server.processing.duration")
+
+	tel = newTelemetry(t, sdktrace.NeverSample(), otelgql.WithPhases())
+	tel.do("{ plain }")
+	tel.expectNames()
+	tel.expectPoints("graphql.server.processing.duration",
+		"1 graphql.processing.type=execute", "1 graphql.processing.type=parse", "1 graphql.processing.type=validate")
 }
 
 func TestSpanKind(t *testing.T) {

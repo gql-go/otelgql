@@ -17,6 +17,7 @@ import (
 	"github.com/gql-go/graphql/gqlerrors"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
@@ -35,6 +36,14 @@ type Extension struct {
 	eventDuration   metric.Float64Histogram
 	batchDuration   metric.Float64Histogram
 	batchSize       metric.Int64Histogram
+
+	requestActive metric.Int64UpDownCounter
+	// activeOptions holds the attributes of requestActive for each type of
+	// operation, made once: the counter changes twice in every request.
+	activeOptions map[string]metric.MeasurementOption
+
+	errorCount         metric.Int64Histogram
+	processingDuration metric.Float64Histogram
 }
 
 var (
@@ -82,6 +91,22 @@ func New(opts ...Option) *Extension {
 	if err != nil {
 		otel.Handle(err)
 	}
+	e.requestActive, err = meter.Int64UpDownCounter(metricRequestActive, metric.WithUnit("{request}"),
+		metric.WithDescription("Number of GraphQL operations in execution."))
+	if err != nil {
+		otel.Handle(err)
+	}
+	e.errorCount, err = meter.Int64Histogram(metricErrorCount, metric.WithUnit("{error}"),
+		metric.WithDescription("Number of errors of the GraphQL responses that have some."),
+		metric.WithExplicitBucketBoundaries(1, 2, 5, 10, 20, 50, 100))
+	if err != nil {
+		otel.Handle(err)
+	}
+	e.processingDuration = duration(metricProcessingDuration, "Duration of the stages of GraphQL requests.")
+	e.activeOptions = map[string]metric.MeasurementOption{}
+	for _, operation := range []string{"query", "mutation", "subscription"} {
+		e.activeOptions[operation] = metric.WithAttributeSet(attribute.NewSet(semconv.GraphQLOperationTypeKey.String(operation)))
+	}
 	return e
 }
 
@@ -100,6 +125,10 @@ type request struct {
 	// taken is set by the execution of the request, so that another one, which
 	// a resolver starts with a context derived from this, does not take it.
 	taken bool
+
+	// The times of the stages, with WithPhases. The spans and measurements are
+	// made once the span of the request exists, which is after both.
+	parsing, parsed, validating, validated time.Time
 }
 
 // operation is an execution in progress. It is only read once it is in a
@@ -109,6 +138,12 @@ type operation struct {
 	span     trace.Span
 	attrs    []attribute.KeyValue
 	duration metric.Float64Histogram
+
+	// active holds the attributes of the request counted in requestActive, or
+	// is nil for what is not counted.
+	active metric.MeasurementOption
+	// executing is when the execution started, with WithPhases.
+	executing time.Time
 }
 
 // Name implements graphql.Extension.
@@ -127,7 +162,14 @@ func (e *Extension) Init(ctx context.Context, p *graphql.Params) context.Context
 
 // ParseDidStart implements graphql.Extension.
 func (e *Extension) ParseDidStart(ctx context.Context) (context.Context, graphql.ParseFinishFunc) {
+	req := e.phasesOf(ctx)
+	if req != nil {
+		req.parsing = time.Now()
+	}
 	return ctx, func(err error) {
+		if req != nil {
+			req.parsed = time.Now()
+		}
 		if err != nil {
 			e.reject(ctx, []gqlerrors.FormattedError{gqlerrors.FormatError(err)}, gqlerrors.KindSyntax)
 		}
@@ -136,10 +178,66 @@ func (e *Extension) ParseDidStart(ctx context.Context) (context.Context, graphql
 
 // ValidationDidStart implements graphql.Extension.
 func (e *Extension) ValidationDidStart(ctx context.Context) (context.Context, graphql.ValidationFinishFunc) {
+	req := e.phasesOf(ctx)
+	if req != nil {
+		req.validating = time.Now()
+	}
 	return ctx, func(errs []gqlerrors.FormattedError) {
+		if req != nil {
+			req.validated = time.Now()
+		}
 		if len(errs) > 0 {
 			e.reject(ctx, errs, gqlerrors.KindValidation)
 		}
+	}
+}
+
+// phasesOf returns the request of ctx when its stages are recorded.
+func (e *Extension) phasesOf(ctx context.Context) *request {
+	if !e.config.phases {
+		return nil
+	}
+	req, _ := ctx.Value(requestKey{e}).(*request)
+	return req
+}
+
+// recordPhases records the parsing and the validation of req, below the span of
+// ctx, which is that of the request. failed is the kind of the errors that
+// stopped the request in one of them, if any.
+func (e *Extension) recordPhases(ctx context.Context, req *request, cached bool, failed gqlerrors.Kind) {
+	if !e.config.phases {
+		return
+	}
+	recording := trace.SpanFromContext(ctx).IsRecording()
+	for _, phase := range [2]struct {
+		name       string
+		process    attribute.KeyValue
+		start, end time.Time
+		fails      gqlerrors.Kind
+	}{
+		{spanParsing, processingParse, req.parsing, req.parsed, gqlerrors.KindSyntax},
+		{spanValidation, processingValidate, req.validating, req.validated, gqlerrors.KindValidation},
+	} {
+		if phase.start.IsZero() || phase.end.IsZero() {
+			continue
+		}
+		attrs := make([]attribute.KeyValue, 1, 3)
+		attrs[0] = phase.process
+		if cached {
+			attrs = append(attrs, keyPlanCached.Bool(true))
+		}
+		if recording {
+			_, span := e.tracer.Start(ctx, phase.name, trace.WithTimestamp(phase.start), trace.WithAttributes(attrs...))
+			if failed == phase.fails {
+				span.SetStatus(codes.Error, "")
+				span.SetAttributes(typeOf(rankOf(failed)))
+			}
+			span.End(trace.WithTimestamp(phase.end))
+		}
+		if failed == phase.fails {
+			attrs = append(attrs, typeOf(rankOf(failed)))
+		}
+		e.processingDuration.Record(ctx, phase.end.Sub(phase.start).Seconds(), metric.WithAttributes(attrs...))
 	}
 }
 
@@ -163,8 +261,10 @@ func (e *Extension) reject(ctx context.Context, errs []gqlerrors.FormattedError,
 		e.recordDocument(span, req.document)
 		e.recordErrors(span, errs, unknown)
 	}
+	e.recordPhases(ctx, req, false, unknown)
 	span.End()
 	e.requestDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(resultErrorType(errs, unknown)))
+	e.errorCount.Record(ctx, int64(len(errs)))
 }
 
 func (e *Extension) recordDocument(span trace.Span, document string) {
@@ -194,6 +294,7 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		req.taken = true
 		start, document = req.start, req.document
 	} else {
+		req = nil
 		start = time.Now()
 		if info.Type == "subscription" {
 			// The context is that of the subscription, which may last for
@@ -234,6 +335,17 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 		e.recordDocument(span, document)
 	}
 	op := &operation{start: start, span: span, attrs: metricAttrs, duration: duration}
+	if req != nil {
+		e.recordPhases(ctx, req, info.PlanCached, gqlerrors.KindUnknown)
+	}
+	if process == processingRequest {
+		if op.active = e.activeOptions[info.Type]; op.active != nil {
+			e.requestActive.Add(ctx, 1, op.active)
+		}
+		if e.config.phases {
+			op.executing = time.Now()
+		}
+	}
 	return context.WithValue(ctx, operationKey{e}, op), graphql.OperationHooks{SkipFields: !recording || e.config.fields == nil}
 }
 
@@ -245,9 +357,12 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 	}
 	return ctx, func(result *graphql.Result) {
 		// Before the span ends, which may export it.
-		elapsed := time.Since(op.start)
+		now := time.Now()
+		elapsed := now.Sub(op.start)
 		attrs := op.attrs
-		if result != nil && len(result.Errors) > 0 {
+		failed := result != nil && len(result.Errors) > 0
+		if failed {
+			e.errorCount.Record(ctx, int64(len(result.Errors)), metric.WithAttributes(attrs...))
 			attrs = append(attrs[:len(attrs):len(attrs)], resultErrorType(result.Errors, gqlerrors.KindUnknown))
 			if op.span.IsRecording() {
 				e.recordErrors(op.span, result.Errors, gqlerrors.KindUnknown)
@@ -255,6 +370,16 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 		}
 		op.span.End()
 		op.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
+		if op.active != nil {
+			e.requestActive.Add(ctx, -1, op.active)
+		}
+		if !op.executing.IsZero() {
+			stage := []attribute.KeyValue{processingExecute}
+			if failed {
+				stage = append(stage, resultErrorType(result.Errors, gqlerrors.KindUnknown))
+			}
+			e.processingDuration.Record(ctx, now.Sub(op.executing).Seconds(), metric.WithAttributes(stage...))
+		}
 	}
 }
 
