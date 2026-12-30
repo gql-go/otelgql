@@ -7,7 +7,8 @@
 set -euo pipefail
 
 fail() {
-	echo "::error::$1" >&2
+	# One line: an annotation ends at the first line break.
+	echo "::error::${1//$'\n'/, }" >&2
 	exit 1
 }
 

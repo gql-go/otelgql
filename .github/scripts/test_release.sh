@@ -106,6 +106,13 @@ check "replace of a direct requirement" "fail:replace directive: example.com/a" 
 check "replace of another module" "fail:replace directive: example.com/z" deps replace-other \
 	"require example.com/a v1.2.3" \
 	"replace example.com/z => example.com/y v1.0.0"
+check "two commits" "fail:example.com/a@v0.0.0-20261230145625-b893137f356c, example.com/b@v0.0.0-2026" deps two \
+	"require example.com/a v0.0.0-20261230145625-b893137f356c" \
+	"require example.com/b v0.0.0-20261230145625-b893137f356c"
+check "two replace directives" "fail:replace directive: example.com/a, example.com/z" deps two-replaces \
+	"require example.com/a v1.2.3" \
+	"replace example.com/a => ../a" \
+	"replace example.com/z => ../z"
 
 if [ "$failures" -ne 0 ]; then
 	echo "$failures failed"
