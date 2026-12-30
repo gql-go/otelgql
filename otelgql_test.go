@@ -844,6 +844,46 @@ func TestDocumentHashAndSignature(t *testing.T) {
 	}
 }
 
+// A request that the server accepts with limits above the default ones is
+// parsed with them again. Selection sets cannot nest deeper than the default
+// and execute, but a value of a scalar of the application can.
+func TestDocumentWithParseOptions(t *testing.T) {
+	levels := parser.DefaultMaxDepth + 10
+	query := "{ any(value: " + strings.Repeat("[", levels) + `"` + secret + `"` + strings.Repeat("]", levels) + ") }"
+	anything := graphql.NewScalar(graphql.ScalarConfig{
+		Name:         "Any",
+		Serialize:    func(value interface{}) interface{} { return value },
+		ParseValue:   func(value interface{}) interface{} { return value },
+		ParseLiteral: func(ast.Value) interface{} { return "given" },
+	})
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{
+		Query: graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+			"any": {Type: graphql.String, Args: graphql.FieldConfigArgument{"value": {Type: anything}},
+				Resolve: func(graphql.ResolveParams) (interface{}, error) { return "ok", nil }},
+		}}),
+		Extensions: []graphql.Extension{otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithDocument(nil), otelgql.WithOperationSignature())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := tel.do(query, func(p *graphql.Params) { p.Schema = schema }); !result.HasErrors() {
+		t.Fatal("the default limit accepts the document")
+	}
+	tel.spans.Reset()
+	result := tel.do(query, func(p *graphql.Params) { p.Schema, p.ParseOptions.MaxDepth = schema, -1 })
+	if result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	span := tel.span("query")
+	if got, _ := attr(span, "graphql.document"); got != "query {\n  any(value: [])\n}" {
+		t.Errorf("document %.80q", got)
+	}
+	if got, _ := attr(span, "graphql.operation.signature"); got != "query{any(value:[])}" {
+		t.Errorf("signature %.80q", got)
+	}
+}
+
 // A request through Execute has the text of its document too.
 func TestDocumentOfExecute(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature())
