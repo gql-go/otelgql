@@ -19,6 +19,7 @@ type config struct {
 	nameInSpanName bool
 	nameInMetrics  bool
 	errorMessages  bool
+	phases         bool
 	fieldPaths     bool
 	document       func(string) string
 	fields         func(*graphql.ResolveInfo) bool
@@ -56,10 +57,23 @@ func WithOperationNameInSpanName() Option {
 }
 
 // WithOperationNameInMetrics adds the graphql.operation.name attribute to the
-// metrics of operations. Clients choose the names, and each one makes a new
-// series, so use it only when the operations are known.
+// durations of requests and of subscription events and to the error count; the
+// active requests and the stages never have it. Clients choose the names, and
+// each one makes a new series, so use it only when the operations are known.
 func WithOperationNameInMetrics() Option {
 	return func(c *config) { c.nameInMetrics = true }
+}
+
+// WithPhases records the stages of each request: the parsing and the validation
+// of its document as spans below that of the operation, and the duration of
+// each, and of the execution, in graphql.server.processing.duration. The
+// execution is timed between the hooks of this extension, so it includes the
+// start hooks of the extensions registered after it and the finish functions
+// of those registered before it. With a
+// plan from a PlanCache, the first two take almost no time and are marked with
+// graphql.plan.cached.
+func WithPhases() Option {
+	return func(c *config) { c.phases = true }
 }
 
 // WithErrorMessages records the messages of the errors in the spans. A message

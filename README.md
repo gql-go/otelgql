@@ -30,6 +30,7 @@ request in `graphql.Params.Context`, so that the spans join its trace.
 | Batch | `GraphQL Batch User.posts` | Each call of a `BatchResolve` |
 | Loader | `GraphQL DataLoader Batch`, followed by the name of the loader | Each fetch of a `Loader` |
 | Field | `User.name` | Only with `WithFieldSpans` |
+| Parsing, validation | `GraphQL Document Parsing`, `GraphQL Document Validation` | Only with `WithPhases`, below the span of the operation |
 
 The span of a batch resolver has `graphql.field.schema_coordinate` and
 `graphql.batch.size`, and that of a loader `graphql.dataloader.name` and
@@ -44,7 +45,9 @@ The span of an operation has the kind `INTERNAL`, so that the span of the HTTP
 server around it stays the only `SERVER` one of the request. Pass
 `WithSpanKind(trace.SpanKindServer)` when nothing else records the request. Each
 span tells what it is in `graphql.processing.type`: `request`,
-`subscription_event`, `resolve`, `batch_resolve` or `dataloader_batch`.
+`subscription_event`, `resolve`, `batch_resolve`, `dataloader_batch`, `parse` or
+`validate`. The last two also have `graphql.plan.cached` when the plan came from
+a `PlanCache`.
 
 Resolvers and fetch functions receive a context with the span, so that the
 spans of a database or HTTP client are its children.
@@ -70,9 +73,20 @@ the failure.
 | `graphql.server.subscription.event.duration` | `s` | `graphql.operation.type`, `error.type` |
 | `graphql.batch.duration` | `s` | `graphql.batch.kind`, `graphql.batch.name`, `error.type` |
 | `graphql.batch.size` | `{item}` | `graphql.batch.kind`, `graphql.batch.name` |
+| `graphql.server.request.active` | `{request}` | `graphql.operation.type` |
+| `graphql.server.response.error_count` | `{error}` | `graphql.operation.type` |
+| `graphql.server.processing.duration` | `s` | `graphql.processing.type`, `graphql.plan.cached`, `error.type` |
 
-All are histograms, whose count is the number of operations or batches. They
-include the requests that are not sampled. The name of a batch is the field or
+All are histograms, whose count is the number of operations or batches, but
+`graphql.server.request.active`, an up-down counter of the operations in
+execution. They include the requests that are not sampled.
+`graphql.server.response.error_count` has only the responses with errors, so
+its count is how many there were. `graphql.server.processing.duration` is
+recorded only with `WithPhases`, for the stages `parse`, `validate` and
+`execute`. The execution is timed between the hooks of this extension, so it
+includes the start hooks of the extensions registered after it and the finish
+functions of those registered before it. With a plan from a `PlanCache`, the
+first two stages take almost no time and have `graphql.plan.cached`. The name of a batch is the field or
 the `LoaderConfig.Name`: give each loader a fixed one, since each name makes a
 new series.
 
@@ -82,7 +96,8 @@ new series.
 | --- | --- |
 | `WithSpanKind` | Sets the kind of the span of an operation |
 | `WithOperationNameInSpanName` | Names spans as `query GetUser` |
-| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations |
+| `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the durations of requests and of subscription events and to the error count; the active requests and the stages never have it |
+| `WithPhases` | Records the parsing and the validation as spans, and the duration of each stage |
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
 | `WithFieldDepth` | Limits those spans to the first levels of the result |
 | `WithOperationAttributes` | Adds attributes of the application, such as the client or the tenant, to the span of each operation |

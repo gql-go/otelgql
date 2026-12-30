@@ -9,9 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gql-go/graphql"
+	"github.com/gql-go/graphql/language/ast"
 	"github.com/gql-go/graphql/language/parser"
 	"github.com/gql-go/otelgql"
 	"go.opentelemetry.io/otel"
@@ -113,11 +115,35 @@ func (tel *telemetry) points(name string) []string {
 				for _, p := range d.DataPoints {
 					points = append(points, fmt.Sprint(p.Count, " sum=", p.Sum, " ", encode(p.Attributes)))
 				}
+			case metricdata.Sum[int64]:
+				for _, p := range d.DataPoints {
+					points = append(points, fmt.Sprint(p.Value, " ", encode(p.Attributes)))
+				}
 			}
 		}
 	}
 	slices.Sort(points)
 	return points
+}
+
+// sum returns the value of a counter.
+func (tel *telemetry) sum(name string) int64 {
+	tel.t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := tel.reader.Collect(context.Background(), &data); err != nil {
+		tel.t.Fatal(err)
+	}
+	total := int64(0)
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if d, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == name {
+				for _, p := range d.DataPoints {
+					total += p.Value
+				}
+			}
+		}
+	}
+	return total
 }
 
 // seconds returns the sum of a metric of durations.
@@ -276,6 +302,209 @@ func TestOperation(t *testing.T) {
 		t.Errorf("kind %v, status %v", span.SpanKind(), span.Status())
 	}
 	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+}
+
+func TestActiveRequests(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	during := make(chan []string, 8)
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{
+		"count": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) {
+			during <- tel.points("graphql.server.request.active")
+			return nil, errors.New("failed")
+		}},
+		"ok": {Type: graphql.String, Resolve: func(graphql.ResolveParams) (interface{}, error) { return "ok", nil }},
+	}})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+		otelgql.New(otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tel.do("query Named { count }", func(p *graphql.Params) { p.Schema = schema })
+	tel.do("{ missing }", func(p *graphql.Params) { p.Schema = schema })
+	// One series, of the type of the operation and without its name.
+	select {
+	case got := <-during:
+		if want := []string{"1 graphql.operation.type=query"}; !slices.Equal(got, want) {
+			t.Errorf("active during the request: %q, want %q", got, want)
+		}
+	default:
+		t.Fatal("the resolver did not run")
+	}
+	tel.expectPoints("graphql.server.request.active", "0 graphql.operation.type=query")
+	// Only the responses with errors, with how many each had.
+	tel.do("query NamedFailure { count a: count }", func(p *graphql.Params) { p.Schema = schema })
+	if result := tel.do("query Named { ok }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	tel.expectPoints("graphql.server.response.error_count", "1 sum=1 ", "2 sum=3 graphql.operation.type=query")
+}
+
+// activeAtEnd is a span processor that reads a counter when a span ends.
+type activeAtEnd struct {
+	sdktrace.SpanProcessor
+	read func() int64
+	seen *[]int64
+}
+
+func (p activeAtEnd) OnEnd(sdktrace.ReadOnlySpan) { *p.seen = append(*p.seen, p.read()) }
+
+// A request is counted out before its span ends, which may take as long as
+// exporting it.
+func TestActiveRequests_BeforeTheSpanEnds(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	var seen []int64
+	tel.tracer.RegisterSpanProcessor(activeAtEnd{tracetest.NewSpanRecorder(), func() int64 { return tel.sum("graphql.server.request.active") }, &seen})
+	schema := newSchema(t, otelgql.New(otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))))
+	tel.do("{ plain }", func(p *graphql.Params) { p.Schema = schema })
+	if want := []int64{0}; !slices.Equal(seen, want) {
+		t.Errorf("active when the span ended: %v, want %v", seen, want)
+	}
+}
+
+// A request is counted as active by the hook that returns the function that
+// counts it out, so that one whose execution never starts is not left counted.
+func TestActiveRequests_Balance(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	info := graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}}
+	ctx, _ := ext.OperationDidStart(context.Background(), info)
+	if got := tel.sum("graphql.server.request.active"); got != 0 {
+		t.Errorf("%d active before the execution starts, want 0", got)
+	}
+	_, finish := ext.ExecutionDidStart(ctx)
+	if got := tel.sum("graphql.server.request.active"); got != 1 {
+		t.Errorf("%d active during the execution, want 1", got)
+	}
+	finish(&graphql.Result{})
+	if got := tel.sum("graphql.server.request.active"); got != 0 {
+		t.Errorf("%d active after the execution, want 0", got)
+	}
+}
+
+// The stages of a request made by a resolver with the context of another one,
+// without Init, are not written to the request around it.
+func TestPhases_ContextOfATakenRequest(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithPhases(), otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	ctx := ext.Init(context.Background(), &graphql.Params{})
+	ctx, _ = ext.OperationDidStart(ctx, graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}})
+	ctx, finish := ext.ExecutionDidStart(ctx)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, parsed := ext.ParseDidStart(ctx)
+			parsed(nil)
+			_, validated := ext.ValidationDidStart(ctx)
+			validated(nil)
+		})
+	}
+	wg.Wait()
+	finish(&graphql.Result{})
+	// Only the execution of the request that took it.
+	tel.expectPoints("graphql.server.processing.duration", "1 graphql.processing.type=execute")
+	tel.expectNames("query")
+}
+
+func TestPhases(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithPhases())
+	cache := graphql.NewPlanCache(graphql.PlanCacheOptions{})
+	cached := func(p *graphql.Params) { p.PlanCache = cache }
+	tel.do("{ plain }", cached)
+	tel.expectNames("GraphQL Document Parsing", "GraphQL Document Validation", "query")
+	request := tel.span("query")
+	for _, name := range []string{"GraphQL Document Parsing", "GraphQL Document Validation"} {
+		span := tel.span(name)
+		expectChild(t, span, request)
+		if span.StartTime().Before(request.StartTime()) || span.EndTime().After(request.EndTime()) || span.EndTime().Before(span.StartTime()) {
+			t.Errorf("%s runs from %v to %v, outside the request", name, span.StartTime(), span.EndTime())
+		}
+	}
+	expectAttrs(t, tel.span("GraphQL Document Parsing"), "graphql.processing.type=parse")
+	if parse, validation := tel.span("GraphQL Document Parsing"), tel.span("GraphQL Document Validation"); validation.StartTime().Before(parse.EndTime()) {
+		t.Error("validation starts before the parsing ends")
+	}
+
+	// The same request again has its plan from the cache.
+	tel.spans.Reset()
+	tel.do("{ plain }", cached)
+	expectAttrs(t, tel.span("GraphQL Document Validation"), "graphql.plan.cached=true,graphql.processing.type=validate")
+	tel.expectPoints("graphql.server.processing.duration",
+		"1 graphql.plan.cached=true,graphql.processing.type=parse", "1 graphql.plan.cached=true,graphql.processing.type=validate",
+		"1 graphql.processing.type=parse", "1 graphql.processing.type=validate", "2 graphql.processing.type=execute")
+}
+
+// The execution is timed from its own hook: what other extensions do between
+// the start of the operation and that of the execution is not part of it.
+func TestPhases_ExecutionStart(t *testing.T) {
+	// With a clock that only the sleep below moves.
+	synctest.Test(t, testPhasesExecutionStart)
+}
+
+func testPhasesExecutionStart(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithPhases(), otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	ctx, _ := ext.OperationDidStart(context.Background(), graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}})
+	time.Sleep(delay)
+	_, finish := ext.ExecutionDidStart(ctx)
+	finish(&graphql.Result{})
+	tel.expectPoints("graphql.server.processing.duration", "1 graphql.processing.type=execute")
+	if seconds := tel.seconds("graphql.server.processing.duration"); seconds >= delay.Seconds() {
+		t.Errorf("the execution took %vs, with the %v before it", seconds, delay)
+	}
+}
+
+func TestPhasesOfFailures(t *testing.T) {
+	for query, want := range map[string]struct {
+		spans  []string
+		failed string
+		points []string
+	}{
+		"{": {[]string{"GraphQL Document Parsing", "GraphQL Operation"}, "GraphQL Document Parsing",
+			[]string{"1 error.type=syntax,graphql.processing.type=parse"}},
+		"{ missing }": {[]string{"GraphQL Document Parsing", "GraphQL Document Validation", "GraphQL Operation"}, "GraphQL Document Validation",
+			[]string{"1 error.type=validation,graphql.processing.type=validate", "1 graphql.processing.type=parse"}},
+		"{ fail }": {[]string{"GraphQL Document Parsing", "GraphQL Document Validation", "query"}, "",
+			[]string{"1 error.type=resolver,graphql.processing.type=execute", "1 graphql.processing.type=parse", "1 graphql.processing.type=validate"}},
+	} {
+		tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithPhases())
+		tel.do(query)
+		tel.expectNames(want.spans...)
+		for _, span := range tel.spans.Ended() {
+			if strings.HasPrefix(span.Name(), "GraphQL Document") && (span.Status().Code == codes.Error) != (span.Name() == want.failed) {
+				t.Errorf("%s: status of %q is %v", query, span.Name(), span.Status())
+			}
+		}
+		tel.expectPoints("graphql.server.processing.duration", want.points...)
+	}
+}
+
+// Without the option, and for a request that is not sampled, the stages have no
+// spans; the second still has their durations.
+func TestPhasesOffAndUnsampled(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.do("{ plain }")
+	tel.expectNames("query")
+	tel.expectPoints("graphql.server.processing.duration")
+
+	started := &startedSpans{}
+	tel = newTelemetry(t, started, otelgql.WithPhases())
+	tel.do("{ plain }")
+	tel.expectNames()
+	if want := []string{"query"}; !slices.Equal(started.names, want) {
+		t.Errorf("spans started %q, want %q", started.names, want)
+	}
+	tel.expectPoints("graphql.server.processing.duration",
+		"1 graphql.processing.type=execute", "1 graphql.processing.type=parse", "1 graphql.processing.type=validate")
 }
 
 func TestSpanKind(t *testing.T) {
@@ -647,6 +876,17 @@ func TestPanicInError(t *testing.T) {
 		}
 	}
 }
+
+// startedSpans is a sampler that samples nothing and keeps the names of the
+// spans it is asked about, which are those that are started.
+type startedSpans struct{ names []string }
+
+func (s *startedSpans) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.names = append(s.names, p.Name)
+	return sdktrace.NeverSample().ShouldSample(p)
+}
+
+func (*startedSpans) Description() string { return "startedSpans" }
 
 // dropFields is a sampler that drops the spans of fields.
 type dropFields struct{ sdktrace.Sampler }

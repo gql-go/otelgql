@@ -9,6 +9,8 @@ const (
 	spanSubscriptionEvent = "GraphQL Subscription Event"
 	spanBatch             = "GraphQL Batch"
 	spanLoaderBatch       = "GraphQL DataLoader Batch"
+	spanParsing           = "GraphQL Document Parsing"
+	spanValidation        = "GraphQL Document Validation"
 
 	eventError = "graphql.error"
 
@@ -17,7 +19,12 @@ const (
 	metricBatchDuration   = "graphql.batch.duration"
 	metricBatchSize       = "graphql.batch.size"
 
+	metricRequestActive      = "graphql.server.request.active"
+	metricErrorCount         = "graphql.server.response.error_count"
+	metricProcessingDuration = "graphql.server.processing.duration"
+
 	keyProcessingType = attribute.Key("graphql.processing.type")
+	keyPlanCached     = attribute.Key("graphql.plan.cached")
 
 	keyErrorCount   = attribute.Key("graphql.error.count")
 	keyErrorMessage = attribute.Key("graphql.error.message")
@@ -46,4 +53,8 @@ var (
 	processingResolve = keyProcessingType.String("resolve")
 	processingLoader  = keyProcessingType.String("dataloader_batch")
 	processingBatch   = keyProcessingType.String("batch_resolve")
+
+	processingParse    = keyProcessingType.String("parse")
+	processingValidate = keyProcessingType.String("validate")
+	processingExecute  = keyProcessingType.String("execute")
 )
