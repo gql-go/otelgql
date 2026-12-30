@@ -60,7 +60,7 @@ type batches struct {
 func (b *batches) of(info graphql.BatchInfo) *batch {
 	key := batchKey{loader: info.Kind == graphql.BatchLoader, name: info.Name}
 	b.mu.RLock()
-	found := b.seen[key]
+	found, full := b.seen[key], len(b.seen) >= maxBatches
 	b.mu.RUnlock()
 	if found != nil {
 		return found
@@ -80,6 +80,10 @@ func (b *batches) of(info graphql.BatchInfo) *batch {
 		attrs = append(attrs, keyBatchName.String(key.name))
 	}
 	made.measured = newMeasured(attrs...)
+	if full {
+		// Nothing is removed, so it stays full: no need to wait for the lock.
+		return made
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -536,9 +536,15 @@ func TestOperationName(t *testing.T) {
 	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithOperationNameInSpanName(), otelgql.WithOperationNameInMetrics())
 	tel.do("query Get { plain }")
 	tel.do("{ plain }")
-	tel.expectNames("query", "query Get")
+	tel.do("query Fail { fail }")
+	tel.do("{ fail }")
+	tel.expectNames("query", "query", "query Fail", "query Get")
 	tel.expectPoints("graphql.server.request.duration",
+		"1 error.type=resolver,graphql.operation.name=Fail,graphql.operation.type=query",
+		"1 error.type=resolver,graphql.operation.type=query",
 		"1 graphql.operation.name=Get,graphql.operation.type=query", "1 graphql.operation.type=query")
+	tel.expectPoints("graphql.server.response.error_count",
+		"1 sum=1 graphql.operation.name=Fail,graphql.operation.type=query", "1 sum=1 graphql.operation.type=query")
 }
 
 func TestErrors(t *testing.T) {
