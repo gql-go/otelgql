@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gql-go/graphql"
+	"github.com/gql-go/graphql/language/ast"
 	"github.com/gql-go/graphql/language/parser"
 	"github.com/gql-go/otelgql"
 	"go.opentelemetry.io/otel"
@@ -329,6 +330,49 @@ func TestActiveRequests(t *testing.T) {
 		t.Fatal(result.Errors)
 	}
 	tel.expectPoints("graphql.server.response.error_count", "1 sum=1 ", "2 sum=3 graphql.operation.type=query")
+}
+
+// A request is counted as active by the hook that returns the function that
+// counts it out, so that one whose execution never starts is not left counted.
+func TestActiveRequests_Balance(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	info := graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}}
+	ctx, _ := ext.OperationDidStart(context.Background(), info)
+	if got := tel.sum("graphql.server.request.active"); got != 0 {
+		t.Errorf("%d active before the execution starts, want 0", got)
+	}
+	_, finish := ext.ExecutionDidStart(ctx)
+	if got := tel.sum("graphql.server.request.active"); got != 1 {
+		t.Errorf("%d active during the execution, want 1", got)
+	}
+	finish(&graphql.Result{})
+	if got := tel.sum("graphql.server.request.active"); got != 0 {
+		t.Errorf("%d active after the execution, want 0", got)
+	}
+}
+
+// The stages of a request made by a resolver with the context of another one,
+// without Init, are not written to the request around it.
+func TestPhases_ContextOfATakenRequest(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	ext := otelgql.New(otelgql.WithPhases(), otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader))))
+	ctx := ext.Init(context.Background(), &graphql.Params{})
+	ctx, _ = ext.OperationDidStart(ctx, graphql.OperationInfo{Type: "query", Definition: &ast.OperationDefinition{}})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_, parsed := ext.ParseDidStart(ctx)
+			parsed(nil)
+			_, validated := ext.ValidationDidStart(ctx)
+			validated(nil)
+		})
+	}
+	wg.Wait()
+	tel.expectPoints("graphql.server.processing.duration")
 }
 
 func TestPhases(t *testing.T) {
