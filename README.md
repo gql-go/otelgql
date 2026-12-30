@@ -139,9 +139,12 @@ of the span of its operation:
   `graphql.OperationSignature` makes it: group by it. Enum values and booleans
   stay, so `@include(if: true)` and `@include(if: false)` are two signatures.
 
-The first and the last parse the text again, for recorded spans only, with the
-`ParseOptions` of the request. A request that the parser refused has neither,
-and one executed with `graphql.Execute` is parsed with the default limits.
+The redacted text and the signature come from parsing the text again, for
+recorded spans only, with the `ParseOptions` of the request. A request that the
+parser refused has neither; a function given to `WithDocument` still receives
+its text. For `graphql.Execute`, the text is the source of the document, parsed
+with the default limits: a document that the application changed after parsing
+it is recorded as it was parsed.
 
 None of them is safe whatever the client is: the names of an operation, of its
 variables and of its fragments are the client's, and so are the aliases. Error
