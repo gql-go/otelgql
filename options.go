@@ -66,7 +66,9 @@ func WithOperationNameInMetrics() Option {
 
 // WithPhases records the stages of each request: the parsing and the validation
 // of its document as spans below that of the operation, and the duration of
-// each, and of the execution, in graphql.server.processing.duration. With a
+// each, and of the execution, in graphql.server.processing.duration. The
+// execution is timed between the hooks of this extension, so it includes the
+// start hooks of the extensions registered after it. With a
 // plan from a PlanCache, the first two take almost no time and are marked with
 // graphql.plan.cached.
 func WithPhases() Option {

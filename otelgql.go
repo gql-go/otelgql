@@ -369,6 +369,10 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 	return ctx, func(result *graphql.Result) {
 		// Before the span ends, which may export it.
 		now := time.Now()
+		// First, since ending the span may take as long as exporting it.
+		if op.active != nil {
+			e.requestActive.Add(ctx, -1, op.active)
+		}
 		elapsed := now.Sub(op.start)
 		attrs := op.attrs
 		failed := result != nil && len(result.Errors) > 0
@@ -381,9 +385,6 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 		}
 		op.span.End()
 		op.duration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attrs...))
-		if op.active != nil {
-			e.requestActive.Add(ctx, -1, op.active)
-		}
 		if op.staged {
 			stage := []attribute.KeyValue{processingExecute}
 			if failed {

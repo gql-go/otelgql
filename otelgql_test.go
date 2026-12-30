@@ -330,7 +330,7 @@ func TestActiveRequests(t *testing.T) {
 		t.Errorf("%d active after the requests, want 0", got)
 	}
 	// Only the responses with errors, with how many each had.
-	tel.do("{ count a: count }", func(p *graphql.Params) { p.Schema = schema })
+	tel.do("query NamedFailure { count a: count }", func(p *graphql.Params) { p.Schema = schema })
 	if result := tel.do("query Named { ok }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
 		t.Fatal(result.Errors)
 	}
