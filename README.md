@@ -84,8 +84,9 @@ execution. They include the requests that are not sampled.
 its count is how many there were. `graphql.server.processing.duration` is
 recorded only with `WithPhases`, for the stages `parse`, `validate` and
 `execute`. The execution is timed between the hooks of this extension, so it
-includes the start hooks of the extensions registered after it; with a plan from a `PlanCache`, the first two take almost no time
-and have `graphql.plan.cached`. The name of a batch is the field or
+includes the start hooks of the extensions registered after it and the finish
+functions of those registered before it. With a plan from a `PlanCache`, the
+first two stages take almost no time and have `graphql.plan.cached`. The name of a batch is the field or
 the `LoaderConfig.Name`: give each loader a fixed one, since each name makes a
 new series.
 

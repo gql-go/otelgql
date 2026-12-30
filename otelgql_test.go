@@ -337,6 +337,30 @@ func TestActiveRequests(t *testing.T) {
 	tel.expectPoints("graphql.server.response.error_count", "1 sum=1 ", "2 sum=3 graphql.operation.type=query")
 }
 
+// activeAtEnd is a span processor that reads a counter when a span ends.
+type activeAtEnd struct {
+	sdktrace.SpanProcessor
+	read func() int64
+	seen *[]int64
+}
+
+func (p activeAtEnd) OnEnd(sdktrace.ReadOnlySpan) { *p.seen = append(*p.seen, p.read()) }
+
+// A request is counted out before its span ends, which may take as long as
+// exporting it.
+func TestActiveRequests_BeforeTheSpanEnds(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample())
+	tel.reader = sdkmetric.NewManualReader()
+	var seen []int64
+	tel.tracer.RegisterSpanProcessor(activeAtEnd{tracetest.NewSpanRecorder(), func() int64 { return tel.sum("graphql.server.request.active") }, &seen})
+	schema := newSchema(t, otelgql.New(otelgql.WithTracerProvider(tel.tracer),
+		otelgql.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(tel.reader)))))
+	tel.do("{ plain }", func(p *graphql.Params) { p.Schema = schema })
+	if want := []int64{0}; !slices.Equal(seen, want) {
+		t.Errorf("active when the span ended: %v, want %v", seen, want)
+	}
+}
+
 // A request is counted as active by the hook that returns the function that
 // counts it out, so that one whose execution never starts is not left counted.
 func TestActiveRequests_Balance(t *testing.T) {
