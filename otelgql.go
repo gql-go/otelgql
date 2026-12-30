@@ -45,7 +45,7 @@ type Extension struct {
 	// operations holds the attributes of the metrics of each type of operation,
 	// and batches those of each batch.
 	operations map[string]*measured
-	batches    batches
+	batches    *batches
 
 	errorCount         metric.Int64Histogram
 	processingDuration metric.Float64Histogram
@@ -111,8 +111,9 @@ func New(opts ...Option) *Extension {
 	e.spanKind = trace.WithSpanKind(e.config.spanKind)
 	e.operations = map[string]*measured{}
 	for _, operation := range []string{"query", "mutation", "subscription"} {
-		e.operations[operation] = newMeasured(semconv.GraphQLOperationTypeKey.String(operation))
+		e.operations[operation] = newMeasured(true, semconv.GraphQLOperationTypeKey.String(operation))
 	}
+	e.batches = &batches{seen: map[batchKey]*batch{}}
 	return e
 }
 
@@ -402,7 +403,7 @@ func (e *Extension) ExecutionDidStart(ctx context.Context) (context.Context, gra
 			e.errorCount.Record(ctx, int64(len(result.Errors)), counted...)
 			rank := resultErrorRank(result.Errors, gqlerrors.KindUnknown)
 			if op.measured != nil {
-				timed = op.measured.failed[rank]
+				timed = op.measured.failure(rank)
 			} else {
 				with := append(op.attrs[:len(op.attrs):len(op.attrs)], typeOf(rank))
 				timed = []metric.RecordOption{metric.WithAttributes(with...)}
@@ -460,13 +461,14 @@ func (e *Extension) ResolveFieldDidStart(ctx context.Context, info *graphql.Reso
 // BatchDidStart implements graphql.BatchExtension.
 func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (graphql.BatchContextFunc, graphql.BatchFinishFunc) {
 	b := e.batches.of(info)
-	start := time.Now()
 	// The attributes are set once the span is known to be recorded, so a
 	// sampler does not see them: it has the name of the span.
 	ctx, span := e.tracer.Start(ctx, b.span)
+	// After the sampler, as the start of the span is.
+	start := time.Now()
 	if span.IsRecording() {
-		if b.name.Valid() {
-			span.SetAttributes(b.process, b.size.Int(info.Size), b.name)
+		if b.name != "" {
+			span.SetAttributes(b.process, b.size.Int(info.Size), b.nameKey.String(b.name))
 		} else {
 			span.SetAttributes(b.process, b.size.Int(info.Size))
 		}
@@ -478,7 +480,7 @@ func (e *Extension) BatchDidStart(ctx context.Context, info graphql.BatchInfo) (
 		e.batchSize.Record(ctx, int64(info.Size), b.measured.ok...)
 		timed := b.measured.ok
 		if err != nil {
-			timed = b.measured.failed[resolverErrorRank(err)]
+			timed = b.measured.failure(resolverErrorRank(err))
 			if span.IsRecording() {
 				e.recordFailure(span, err)
 				span.SetAttributes(keyBatchFailed.Int(failed))

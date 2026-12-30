@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -789,6 +790,36 @@ func TestBatchNames(t *testing.T) {
 	if spans := len(tel.spans.Ended()); spans != 4*names {
 		t.Errorf("%d spans, want %d", spans, 4*names)
 	}
+}
+
+// seenBySampler is a sampler that samples everything and keeps the attributes
+// each span starts with.
+type seenBySampler struct{ attrs map[string]string }
+
+func (s *seenBySampler) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	s.attrs[p.Name] = encode(attribute.NewSet(p.Attributes...))
+	return sdktrace.AlwaysSample().ShouldSample(p)
+}
+
+func (*seenBySampler) Description() string { return "seenBySampler" }
+
+// A sampler sees the attributes of the span of an operation, and only the name
+// of that of a batch, whose attributes are set once it is recorded.
+func TestSamplerAttributes(t *testing.T) {
+	sampler := &seenBySampler{attrs: map[string]string{}}
+	tel := newTelemetry(t, sampler)
+	tel.do("query Get { users { posts team } }")
+	want := map[string]string{
+		"query":                          "graphql.operation.name=Get,graphql.operation.type=query,graphql.processing.type=request",
+		"GraphQL Batch User.posts":       "",
+		"GraphQL DataLoader Batch teams": "",
+		"inner posts":                    "",
+		"inner fetch":                    "",
+	}
+	if !maps.Equal(sampler.attrs, want) {
+		t.Errorf("the sampler saw %q, want %q", sampler.attrs, want)
+	}
+	expectAttrs(t, tel.span("GraphQL Batch User.posts"), "graphql.batch.size=3,graphql.field.schema_coordinate=User.posts,graphql.processing.type=batch_resolve")
 }
 
 func TestBatchPanic(t *testing.T) {

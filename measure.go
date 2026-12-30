@@ -19,16 +19,39 @@ type measured struct {
 	failed [len(kinds) + 1][]metric.RecordOption
 	// counted is ok for a counter.
 	counted []metric.AddOption
+
+	// attrs is set in place of failed for what is not kept, which makes the
+	// options of a failure only when it has one.
+	attrs []attribute.KeyValue
 }
 
-func newMeasured(attrs ...attribute.KeyValue) *measured {
+// newMeasured returns the options for attrs. With kept, those of every failure
+// are made too, for the calls to come.
+func newMeasured(kept bool, attrs ...attribute.KeyValue) *measured {
 	ok := metric.WithAttributeSet(attribute.NewSet(attrs...))
 	m := &measured{ok: []metric.RecordOption{ok}, counted: []metric.AddOption{ok}}
+	if !kept {
+		m.attrs = attrs
+		return m
+	}
 	for rank := range m.failed {
-		with := append(attrs[:len(attrs):len(attrs)], typeOf(rank))
-		m.failed[rank] = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(with...))}
+		m.failed[rank] = failedOption(attrs, rank)
 	}
 	return m
+}
+
+func failedOption(attrs []attribute.KeyValue, rank int) []metric.RecordOption {
+	with := append(attrs[:len(attrs):len(attrs)], typeOf(rank))
+	return []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(with...))}
+}
+
+// failure returns the options of a measurement that failed with the error.type
+// of rank.
+func (m *measured) failure(rank int) []metric.RecordOption {
+	if m.attrs != nil {
+		return failedOption(m.attrs, rank)
+	}
+	return m.failed[rank]
 }
 
 // maxBatches is the most batches whose names are kept. They are the fields
@@ -44,10 +67,12 @@ type batchKey struct {
 // batch is what is recorded for the calls of one batch resolver, or for the
 // fetches of one loader.
 type batch struct {
-	span     string
-	process  attribute.KeyValue
-	size     attribute.Key
-	name     attribute.KeyValue
+	span    string
+	process attribute.KeyValue
+	size    attribute.Key
+	// nameKey is the attribute of the span for name, which may be empty.
+	nameKey  attribute.Key
+	name     string
 	measured *measured
 }
 
@@ -67,21 +92,21 @@ func (b *batches) of(info graphql.BatchInfo) *batch {
 	}
 	// The metrics name both kinds alike, and the spans of loaders as the draft
 	// of the conventions does.
-	made := &batch{span: spanBatch, process: processingBatch, size: keyBatchSize}
-	kind, nameKey := "field", keyFieldCoordinate
+	made := &batch{span: spanBatch, process: processingBatch, size: keyBatchSize, nameKey: keyFieldCoordinate, name: key.name}
+	kind := "field"
 	if key.loader {
-		made.span, made.process, made.size = spanLoaderBatch, processingLoader, keyLoaderBatchSize
-		kind, nameKey = "loader", keyLoaderName
+		made.span, made.process, made.size, made.nameKey = spanLoaderBatch, processingLoader, keyLoaderBatchSize, keyLoaderName
+		kind = "loader"
 	}
 	attrs := []attribute.KeyValue{keyBatchKind.String(kind)}
 	if key.name != "" {
 		made.span += " " + key.name
-		made.name = nameKey.String(key.name)
 		attrs = append(attrs, keyBatchName.String(key.name))
 	}
-	made.measured = newMeasured(attrs...)
+	// Nothing is removed, so once full it stays full: no need to wait for the
+	// lock, or to make what only later calls would use.
+	made.measured = newMeasured(!full, attrs...)
 	if full {
-		// Nothing is removed, so it stays full: no need to wait for the lock.
 		return made
 	}
 
@@ -91,9 +116,6 @@ func (b *batches) of(info graphql.BatchInfo) *batch {
 		return found
 	}
 	if len(b.seen) < maxBatches {
-		if b.seen == nil {
-			b.seen = map[batchKey]*batch{}
-		}
 		b.seen[key] = made
 	}
 	return made
