@@ -2,6 +2,8 @@ package otelgql_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -715,23 +717,134 @@ func TestValidationRule(t *testing.T) {
 	}
 }
 
-func TestDocument(t *testing.T) {
-	query := `{ hello }`
-	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil))
-	tel.do(query)
-	expectAttrs(t, tel.span("query"), "graphql.document={ hello },graphql.operation.type=query,graphql.processing.type=request")
+// attr returns the value of an attribute of a span, and whether it has it.
+func attr(span sdktrace.ReadOnlySpan, key string) (string, bool) {
+	for _, kv := range span.Attributes() {
+		if string(kv.Key) == key {
+			return kv.Value.AsString(), true
+		}
+	}
+	return "", false
+}
 
+// documentQuery has the secret in every kind of value that is replaced.
+const documentQuery = `query Get($n: Int = 7) { a: hello(in: 12) b: hello(in: $n) users { team } c: fail @include(if: true) } # ` + secret
+
+func TestDocument(t *testing.T) {
+	// Without a function, the values of the client are replaced.
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil))
+	tel.do(documentQuery)
+	want := "query Get($n: Int = 0) {\n  a: hello(in: 0)\n  b: hello(in: $n)\n  users {\n    team\n  }\n  c: fail @include(if: true)\n}"
+	if got, _ := attr(tel.span("query"), "graphql.document"); got != want {
+		t.Errorf("document:\n%s\nwant:\n%s", got, want)
+	}
+	for _, key := range []string{"graphql.document.hash", "graphql.operation.signature"} {
+		if got, ok := attr(tel.span("query"), key); ok {
+			t.Errorf("%s = %q without its option", key, got)
+		}
+	}
+
+	// A function gets the text as sent, and decides.
+	sent := ""
 	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(document string) string {
+		sent = document
 		return strings.ReplaceAll(document, secret, "?")
 	}))
 	tel.do(secret)
-	if got := attrs(tel.span("GraphQL Operation")); !strings.HasPrefix(got, "error.type=syntax,graphql.document=?,") {
-		t.Errorf("attributes %s", got)
+	if got, _ := attr(tel.span("GraphQL Operation"), "graphql.document"); got != "?" || sent != secret {
+		t.Errorf("document %q, the function got %q", got, sent)
 	}
 
 	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(func(string) string { return "" }))
-	tel.do(query)
-	expectAttrs(t, tel.span("query"), "graphql.operation.type=query,graphql.processing.type=request")
+	tel.do(documentQuery)
+	if got, ok := attr(tel.span("query"), "graphql.document"); ok {
+		t.Errorf("document %q for an empty text", got)
+	}
+}
+
+// What is recorded of a request that fails before its execution.
+func TestDocumentOfFailures(t *testing.T) {
+	all := []otelgql.Option{otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature()}
+	for name, test := range map[string]struct {
+		query, operation    string
+		document, signature string
+	}{
+		// It does not parse, so there is nothing to redact.
+		"syntax": {query: `{ hello(in: "` + secret + `" }`},
+		"validation": {query: `query Q { missing(x: "` + secret + `") }`, operation: "Q",
+			document: "query Q {\n  missing(x: \"\")\n}", signature: `query Q{missing(x:"")}`},
+		// The operation asked for is the one that is not there.
+		"operation": {query: `query Q { hello(in: 3) }`, operation: secret, document: "query Q {\n  hello(in: 0)\n}"},
+	} {
+		tel := newTelemetry(t, sdktrace.AlwaysSample(), all...)
+		tel.do(test.query, func(p *graphql.Params) { p.OperationName = test.operation })
+		span := tel.span("GraphQL Operation")
+		if got, _ := attr(span, "graphql.document"); got != test.document {
+			t.Errorf("%s: document %q, want %q", name, got, test.document)
+		}
+		if got, _ := attr(span, "graphql.operation.signature"); got != test.signature {
+			t.Errorf("%s: signature %q, want %q", name, got, test.signature)
+		}
+		sum := sha256.Sum256([]byte(test.query))
+		if got, _ := attr(span, "graphql.document.hash"); got != "sha256:"+hex.EncodeToString(sum[:]) {
+			t.Errorf("%s: hash %q", name, got)
+		}
+		if recorded := fmt.Sprint(span.Attributes(), span.Events()); strings.Contains(recorded, secret) {
+			t.Errorf("%s: a value was recorded: %s", name, recorded)
+		}
+	}
+}
+
+func TestDocumentHashAndSignature(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocumentHash(), otelgql.WithOperationSignature())
+	tel.do(documentQuery)
+	span := tel.span("query")
+	sum := sha256.Sum256([]byte(documentQuery))
+	if got, _ := attr(span, "graphql.document.hash"); got != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Errorf("hash %q", got)
+	}
+	want := "query Get($n:Int=0){fail@include(if:true) hello(in:$n) hello(in:0) users{team}}"
+	if got, _ := attr(span, "graphql.operation.signature"); got != want {
+		t.Errorf("signature %q, want %q", got, want)
+	}
+	if got, ok := attr(span, "graphql.document"); ok {
+		t.Errorf("document %q without its option", got)
+	}
+
+	// Another layout, other values and other aliases: the same signature, and
+	// another hash.
+	tel.spans.Reset()
+	tel.do("query Get($n: Int = 1) {\n  users { team }\n  x: fail @include(if: true)\n  hello(in: 99)\n  y: hello(in: $n)\n}")
+	again := tel.span("query")
+	if got, _ := attr(again, "graphql.operation.signature"); got != want {
+		t.Errorf("signature %q, want %q", got, want)
+	}
+	first, _ := attr(span, "graphql.document.hash")
+	if second, _ := attr(again, "graphql.document.hash"); second == first || !strings.HasPrefix(second, "sha256:") {
+		t.Errorf("hashes %q and %q", first, second)
+	}
+}
+
+// A request through Execute has the text of its document too.
+func TestDocumentOfExecute(t *testing.T) {
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature())
+	const query = `query A { hello(in: 5) } query B { plain }`
+	document, err := parser.Parse(parser.ParseParams{Source: query})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graphql.Execute(graphql.ExecuteParams{Schema: tel.schema, AST: document, OperationName: "B"})
+	span := tel.span("query")
+	if got, _ := attr(span, "graphql.document"); got != "query A {\n  hello(in: 0)\n}\n\nquery B {\n  plain\n}" {
+		t.Errorf("document %q", got)
+	}
+	if got, _ := attr(span, "graphql.operation.signature"); got != "query B{plain}" {
+		t.Errorf("signature %q", got)
+	}
+	sum := sha256.Sum256([]byte(query))
+	if got, _ := attr(span, "graphql.document.hash"); got != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Errorf("hash %q", got)
+	}
 }
 
 func TestBatches(t *testing.T) {
@@ -1253,7 +1366,7 @@ func TestNestedExecution(t *testing.T) {
 	outer, nested := tel.span("query Outer"), tel.span("query Inner")
 	expectChild(t, nested, outer)
 	expectChild(t, tel.span("inner hello"), nested)
-	if got := attrs(nested); !strings.Contains(got, "graphql.document=query Inner { hello }") {
+	if got := attrs(nested); !strings.Contains(got, "graphql.document=query Inner {\n  hello\n}") {
 		t.Errorf("attributes %s", got)
 	}
 }
@@ -1337,4 +1450,7 @@ func BenchmarkDo(b *testing.B) {
 	b.Run("unsampled", func(b *testing.B) { run(b, sampled(sdktrace.NeverSample())) })
 	b.Run("sampled", func(b *testing.B) { run(b, sampled(sdktrace.AlwaysSample())) })
 	b.Run("fields", func(b *testing.B) { run(b, sampled(sdktrace.AlwaysSample(), otelgql.WithFieldSpans(nil))) })
+	b.Run("document", func(b *testing.B) {
+		run(b, sampled(sdktrace.AlwaysSample(), otelgql.WithDocument(nil), otelgql.WithDocumentHash(), otelgql.WithOperationSignature()))
+	})
 }
