@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency: release
+
+defaults:
+  run:
+    # Explicit bash enables pipefail.
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  tag:
+    name: Check and tag ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          # The token is given to the step that pushes the tag, not left
+          # where the tests and what they run can read it.
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Validate version
+        run: |
+          latest=$(.github/scripts/release-version.sh "$VERSION" "$GITHUB_REF")
+          echo "LATEST=$latest" >>"$GITHUB_ENV"
+
+      - name: Check that the dependencies are released
+        run: |
+          .github/scripts/release-deps.sh
+          # The tests do not load a requirement that no package uses, so a
+          # version of it that does not exist would pass them.
+          go mod tidy -diff
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Check the API changes since ${{ env.LATEST }}
+        if: env.LATEST != ''
+        run: |
+          # gorelease accepts any v0 version, so its report is checked here:
+          # no incompatible changes, and new API needs a minor release.
+          GOBIN="$RUNNER_TEMP" go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261124000051-d6646c509b6d
+          "$RUNNER_TEMP/gorelease" -base="$LATEST" -version="$VERSION" | tee "$RUNNER_TEMP/gorelease.txt"
+          if grep -qE '^## (incompatible changes|errors)' "$RUNNER_TEMP/gorelease.txt"; then
+            echo "::error::Incompatible changes or errors since $LATEST."; exit 1
+          fi
+          if grep -q '^## compatible changes' "$RUNNER_TEMP/gorelease.txt" &&
+             [ "${VERSION%.*}" = "${LATEST%.*}" ]; then
+            echo "::error::New exported API since $LATEST requires a minor release, not $VERSION."; exit 1
+          fi
+
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "$VERSION"
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "$VERSION"
+
+  # Separate job so that "Re-run failed jobs" can retry publication after the
+  # tag exists.
+  publish:
+    name: Publish ${{ inputs.version }}
+    needs: tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists."
+          else
+            gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$VERSION"
+          fi
+
+      - name: Remind to announce a minor release
+        if: endsWith(inputs.version, '.0')
+        run: |
+          title="$GITHUB_REPOSITORY $VERSION released"
+          body="Release notes: https://github.com/$GITHUB_REPOSITORY/releases/tag/$VERSION"
+          url="https://github.com/gql-go/.github/discussions/new?category=announcements&title=$(jq -rn --arg s "$title" '$s|@uri')&body=$(jq -rn --arg s "$body" '$s|@uri')"
+          {
+            echo "## Announce this release"
+            echo
+            echo "$VERSION is a minor release. [Open the announcement]($url), add a sentence on what matters most in this version, and publish it."
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "::notice::Minor release: announce it in Discussions. The link is in the run summary."
+
+      - name: Warm the Go module proxy and checksum database
+        run: |
+          module="github.com/$GITHUB_REPOSITORY"
+          # The proxy caches fetch errors for about 30 minutes, and right after
+          # a tag it sometimes cannot reach GitHub; retry for about an hour.
+          for url in "https://proxy.golang.org/$module/@v/$VERSION.info" \
+                     "https://sum.golang.org/lookup/$module@$VERSION"; do
+            for attempt in $(seq 1 13); do
+              out=$(curl -sS --max-time 30 -w '\nHTTP %{http_code}' "$url" 2>&1 || true)
+              if [[ "$out" == *"HTTP 200" ]]; then echo "$out"; break; fi
+              echo "Attempt $attempt/13: $out"
+              if [ "$attempt" -eq 13 ]; then
+                echo "::error::$url did not resolve within an hour. The release is published; re-run this job later to warm the proxy."
+                exit 1
+              fi
+              sleep 300
+            done
+          done

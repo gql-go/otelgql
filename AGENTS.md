@@ -208,5 +208,14 @@ unverified. Most severe first:
 
 Releases follow [semantic versioning](https://semver.org/) within `v0`: new
 features are a minor release, fixes only a patch. The README states the version
-of `gql-go/graphql` that each one needs. Tags are immutable: withdraw a bad
-release with a `retract` directive in a new version.
+of `gql-go/graphql` that each one needs.
+
+Maintainers cut releases with the `Release` workflow (Actions, Run workflow,
+enter the version). It runs the tests, checks that `go.mod` requires only
+released versions, that the exported API has no incompatible change since the
+latest tag and that new API comes with a minor version. Then it creates the
+tag, publishes a GitHub Release with generated notes and warms the Go module
+proxy. The checks of the version and of `go.mod` are the scripts
+`release-version.sh` and `release-deps.sh` in `.github/scripts`; CI tests them
+with `test_release.sh`. Do not create release tags by hand. Tags are immutable:
+withdraw a bad release with a `retract` directive in a new version.
