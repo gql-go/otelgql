@@ -84,9 +84,19 @@ new series.
 | `WithOperationNameInSpanName` | Names spans as `query GetUser` |
 | `WithOperationNameInMetrics` | Adds `graphql.operation.name` to the metrics of operations |
 | `WithFieldSpans` | Adds a span for each field that a filter selects |
+| `WithFieldDepth` | Limits those spans to the first levels of the result |
+| `WithOperationAttributes` | Adds attributes of the application, such as the client or the tenant, to the span of each operation |
 | `WithDocument` | Records the text of the request, after a function redacts it |
 | `WithErrorMessages` | Records the messages of errors |
 | `WithFieldPaths` | Records the path of a field in the result, such as `users[0].name`, in its span and in the events of its errors |
+
+A field below a list has a span for each item, so a list of a thousand items
+makes a thousand spans for each field selected below it: `WithFieldDepth` and
+the filter of `WithFieldSpans` keep that in hand.
+
+The function of `WithOperationAttributes` receives the context of the request,
+where the application keeps what identifies it, and the operation. Its
+attributes go to the span only: in a metric, each value would be a new series.
 
 Clients choose operation names, so the two options about them are for applications that
 know their operations, such as those with persisted queries. Documents, error

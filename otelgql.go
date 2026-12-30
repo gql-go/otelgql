@@ -221,6 +221,12 @@ func (e *Extension) OperationDidStart(ctx context.Context, info graphql.Operatio
 
 	ctx, span := e.tracer.Start(ctx, name, options...)
 	recording := span.IsRecording()
+	if recording && e.config.attributes != nil {
+		span.SetAttributes(e.config.operationAttributes(ctx, info)...)
+		// Again, so that none of them takes the place of one of these.
+		span.SetAttributes(attrs...)
+		span.SetAttributes(process)
+	}
 	if recording && e.config.document != nil {
 		if loc := info.Definition.Loc; document == "" && loc != nil && loc.Source != nil {
 			document = string(loc.Source.Body)

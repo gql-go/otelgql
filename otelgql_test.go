@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -730,6 +731,108 @@ func TestSharedOptions(t *testing.T) {
 		wg.Go(func() { otelgql.New(opts...) })
 	}
 	wg.Wait()
+}
+
+func TestFieldDepth(t *testing.T) {
+	const query = "{ hello users { id team } }"
+	for depth, want := range map[int][]string{
+		-1: {"GraphQL DataLoader Batch teams", "Query.hello", "Query.users", "User.id", "User.id", "User.id", "User.team", "User.team", "User.team", "inner fetch", "inner hello", "query"},
+		0:  {"GraphQL DataLoader Batch teams", "Query.hello", "Query.users", "User.id", "User.id", "User.id", "User.team", "User.team", "User.team", "inner fetch", "inner hello", "query"},
+		1:  {"GraphQL DataLoader Batch teams", "Query.hello", "Query.users", "inner fetch", "inner hello", "query"},
+		// The items of the list are at its level.
+		2: {"GraphQL DataLoader Batch teams", "Query.hello", "Query.users", "User.id", "User.id", "User.id", "User.team", "User.team", "User.team", "inner fetch", "inner hello", "query"},
+	} {
+		var calls atomic.Int32
+		tel := newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithFieldDepth(depth),
+			otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { calls.Add(1); return true }))
+		tel.do(query)
+		called := int(calls.Load())
+		if got := tel.names(); !slices.Equal(got, want) {
+			t.Errorf("depth %d: spans %q, want %q", depth, got, want)
+		}
+		// The filter is not asked about the fields left out.
+		if fields := len(want) - 4; called != fields {
+			t.Errorf("depth %d: the filter was called %d times, want %d", depth, called, fields)
+		}
+	}
+}
+
+// A limit above one leaves out the levels below it.
+func TestFieldDepth_Levels(t *testing.T) {
+	leaf := func(graphql.ResolveParams) (interface{}, error) { return "leaf", nil }
+	node := func(graphql.ResolveParams) (interface{}, error) { return []struct{}{{}, {}}, nil }
+	third := graphql.NewObject(graphql.ObjectConfig{Name: "Third", Fields: graphql.Fields{"c": {Type: graphql.String, Resolve: leaf}}})
+	second := graphql.NewObject(graphql.ObjectConfig{Name: "Second", Fields: graphql.Fields{"b": {Type: graphql.NewList(third), Resolve: node}}})
+	query := graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: graphql.Fields{"a": {Type: graphql.NewList(second), Resolve: node}}})
+	for depth, want := range map[int][]string{
+		1: {"Query.a", "query"},
+		2: {"Query.a", "Second.b", "Second.b", "query"},
+		3: {"Query.a", "Second.b", "Second.b", "Third.c", "Third.c", "Third.c", "Third.c", "query"},
+	} {
+		var calls atomic.Int32
+		tel := newTelemetry(t, sdktrace.AlwaysSample())
+		schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query, Extensions: []graphql.Extension{
+			otelgql.New(otelgql.WithTracerProvider(tel.tracer), otelgql.WithFieldDepth(depth),
+				otelgql.WithFieldSpans(func(*graphql.ResolveInfo) bool { calls.Add(1); return true })),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result := tel.do("{ a { b { c } } }", func(p *graphql.Params) { p.Schema = schema }); result.HasErrors() {
+			t.Fatal(result.Errors)
+		}
+		if got := tel.names(); !slices.Equal(got, want) {
+			t.Errorf("depth %d: spans %q, want %q", depth, got, want)
+		}
+		if got := int(calls.Load()); got != len(want)-1 {
+			t.Errorf("depth %d: the filter was called %d times, want %d", depth, got, len(want)-1)
+		}
+	}
+}
+
+type tenantKey struct{}
+
+func TestOperationAttributes(t *testing.T) {
+	calls := 0
+	attributes := otelgql.WithOperationAttributes(func(ctx context.Context, operation graphql.OperationInfo) []attribute.KeyValue {
+		calls++
+		tenant, _ := ctx.Value(tenantKey{}).(string)
+		return []attribute.KeyValue{
+			attribute.String("app.tenant", tenant), attribute.String("app.operation", operation.Name),
+			// Keys of the package keep the values it gives them.
+			attribute.String("graphql.operation.type", "mutation"), attribute.String("graphql.processing.type", "other"),
+		}
+	})
+	ctx := context.WithValue(context.Background(), tenantKey{}, "acme")
+	tel := newTelemetry(t, sdktrace.AlwaysSample(), attributes)
+	tel.do("query Get { plain users { posts } }", func(p *graphql.Params) { p.Context = ctx })
+	expectAttrs(t, tel.span("query"), "app.operation=Get,app.tenant=acme,graphql.operation.name=Get,graphql.operation.type=query,graphql.processing.type=request")
+	// Only the span of the operation has them, and no metric.
+	if got := attrs(tel.span("GraphQL Batch User.posts")); strings.Contains(got, "app.") {
+		t.Errorf("attributes of the batch: %s", got)
+	}
+	tel.expectPoints("graphql.server.request.duration", "1 graphql.operation.type=query")
+
+	tel = newTelemetry(t, sdktrace.NeverSample(), attributes)
+	calls = 0
+	tel.do("{ plain }")
+	if calls != 0 {
+		t.Error("called for a request that is not sampled")
+	}
+
+	var reported []string
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { reported = append(reported, err.Error()) }))
+	defer otel.SetErrorHandler(previous)
+	tel = newTelemetry(t, sdktrace.AlwaysSample(), otelgql.WithOperationAttributes(
+		func(context.Context, graphql.OperationInfo) []attribute.KeyValue { panic(secret) }))
+	if result := tel.do("{ plain }"); result.HasErrors() {
+		t.Error(result.Errors)
+	}
+	expectAttrs(t, tel.span("query"), "graphql.operation.type=query,graphql.processing.type=request")
+	if want := []string{"otelgql: the function of WithOperationAttributes panicked with a string"}; !slices.Equal(reported, want) {
+		t.Errorf("reported %q, want %q", reported, want)
+	}
 }
 
 func TestFieldSpanFilter(t *testing.T) {
