@@ -41,7 +41,7 @@ fi
 if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]; then
 	fail "$version is not greater than the latest tag $latest."
 fi
-# The announcement and the API check tell a minor release by its patch number.
+# The announcement tells a minor release by its patch number.
 if [ "$line" != "${latest%.*}" ] && [ "${version##*.}" != 0 ]; then
 	fail "The first release of a minor line ends in .0."
 fi
