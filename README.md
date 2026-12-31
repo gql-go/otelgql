@@ -3,8 +3,11 @@
 OpenTelemetry traces and metrics for
 [`github.com/gql-go/graphql`](https://github.com/gql-go/graphql).
 
-> Not released yet. It needs the extension hooks of `graphql` v0.21.0, which is
-> not released either: `go.mod` points to a commit of its `master` branch.
+```sh
+go get github.com/gql-go/otelgql
+```
+
+It needs `graphql` v0.21.0 or later.
 
 ## Use
 
